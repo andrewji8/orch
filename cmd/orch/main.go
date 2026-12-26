@@ -43,7 +43,7 @@ var usageText = `usage:
   orch events <run-id> [--after <seq>] [--state sqlite|memory] [--state-path <path>]
 
 state backends:
-  sqlite (default)  persistent store from O1; reports not-wired until O1 lands
+  sqlite (default)  persistent SQLite store from O1 (--state-path ./orch.state)
   memory            in-process store, useful for tests and manual runs
 `
 
