@@ -16,10 +16,28 @@ Three adapters ship in this package:
 ## Prompt input
 
 Tasks carry their prompt in `core.Task.PromptFile`. The adapter reads that file
-verbatim (the worker gets one argv element, so line breaks and quotes survive
-intact; no shell ever re-splits them). Tests and tiny embeds may instead set
+verbatim and hands it to the runner as one argv element; no shell ever
+re-splits it. **One platform caveat:** on Windows the dsh command reaches the
+worker through the `npx.cmd` batch-shim path (`defaultRun`), and a prompt that
+contains newline characters breaks cmd's line-oriented parsing of the shim —
+observed in the O3 smoke: multi-line prompts made dsh exit 0 without writing
+anything, while the same task with a single-line prompt completed in seconds.
+Keep dsh prompt files on one line (OpenCode, a native `.exe`, has no such
+limit because it is spawned directly). Tests and tiny embeds may instead set
 the adapter's `InlinePrompt` field; a task with neither is a hard error rather
 than a silent empty-message run.
+
+## Known limitations (observed in smoke, P1 hardening)
+
+- **dsh + multi-line prompt + Windows `npx.cmd` shim**: a prompt containing
+  newlines is delivered as one quoted argv element; `cmd /d /s /c` parsing of
+  the batch-shim line then truncates at the first newline, so dsh receives a
+  mangled prompt and finishes quickly without producing `REPORT.md`.
+  Workaround (used by `examples/smoke/dsh-real.yaml`): keep the prompt file
+  single-line. P1: either pass the prompt through a temp file argv for
+  batch-shim workers or route dsh through a native shim. The dual-criteria
+  check (exit 0 **and** `REPORT.md` present) is what caught this as a failed
+  task instead of a silent success.
 
 ## DshAdapter (`dsh`)
 
