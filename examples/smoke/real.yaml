@@ -1,0 +1,18 @@
+# O3 smoke fixture: a real OpenCode worker writes hello.txt, then a gate
+# checks both existence (type fails loudly when absent) and exact content.
+# Paths (prompt_file, cwd) resolve relative to the process working directory;
+# run from the repository root, e.g. via `orch run examples/smoke/real.yaml`.
+
+run: smoke-opencode
+repo: orch.smoke
+
+tasks:
+  - id: hello
+    cwd: testwork\o3
+    agent:
+      kind: opencode
+      model: magpie/k-exaone
+    prompt_file: examples/smoke/prompts/hello.txt
+    budget: 120
+    gates:
+      - cmd: 'type hello.txt | findstr /X /C:"orch smoke ok" >nul'

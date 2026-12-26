@@ -1,0 +1,9 @@
+You are running the orch O3 smoke test.
+
+Create a file named `hello.txt` in the current working directory.
+Its entire content must be exactly one line, with no trailing spaces:
+
+orch smoke ok
+
+Write only that file and do not modify anything else. After writing it,
+verify the content with `type hello.txt`.
