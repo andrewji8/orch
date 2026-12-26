@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -24,8 +25,9 @@ type Evaluator interface {
 // passes on exit 0, and (when Expect is set) re-checks named outputs
 // produced under ORCH_GATE_OUT (a JSON file written by the gate command).
 type Cmd struct {
-	// RunShell lets tests override process execution.
-	RunShell func(ctx context.Context, dir, shell string, cmdline []string) (string, error)
+	// RunShell lets tests override how a gate command string is executed in
+	// dir. It receives the full command and returns the combined output.
+	RunShell func(ctx context.Context, dir, command string) (string, error)
 }
 
 func NewCmd() *Cmd {
@@ -39,7 +41,15 @@ func (c *Cmd) Evaluate(ctx context.Context, t *core.Task, g core.GateSpec) (bool
 	if c.RunShell == nil {
 		c.RunShell = runShell
 	}
-	out, err := c.RunShell(ctx, t.CWD, "", []string{"cmd", "/C", g.Cmd})
+	// /d disables AutoRun; /s makes cmd.exe strip only a single surrounding
+	// pair of quotes from the /c argument, so a gate command that embeds
+	// quotes (e.g. `findstr /i "orch smoke ok" f.txt`) survives intact
+	// instead of being mangled the way a bare `cmd /C` would peel it.
+	// The gate command is executed as a shell line inside the task's working
+	// directory. On Windows it is written to a temp .cmd file (see runShell)
+	// so embedded quotes survive cmd.exe verbatim instead of being mangled by
+	// Go's argv escaping.
+	out, err := c.RunShell(ctx, t.CWD, g.Cmd)
 	if err != nil {
 		// nonzero exit → gate failed (not an evaluation error) unless
 		// the command could not start at all
@@ -125,15 +135,41 @@ func parseNum(s string) (float64, error) {
 	return strconv.ParseFloat(strings.TrimSpace(s), 64)
 }
 
-func runShell(ctx context.Context, dir, shell string, cmdline []string) (string, error) {
-	cmd := exec.CommandContext(ctx, cmdline[0], cmdline[1:]...)
-	cmd.Dir = dir
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
+// runShell executes one gate command inside dir and returns the combined
+// stdout/stderr.
+//
+// On Windows the command is written to a temporary .cmd file and run via
+// `cmd /d /c <file>`. This is deliberate: when a command line containing
+// embedded double quotes is passed as a single argv element, Go's
+// syscall.EscapeArg rewrites the inner quotes as backslash-escaped \" which
+// cmd.exe does not understand (it uses ^ not \ as the escape char). The
+// quotes then survive mangled and downstream tools like findstr see a broken
+// argument list. Lines inside a .cmd file are parsed literally, so quotes
+// survive intact. This mirrors the .cmd shim in the adapter's batch path.
+//
+// On other platforms we fall back to `sh -c`, which already owns its own
+// quote handling and does not suffer the same Go-escaping artefact.
+func runShell(ctx context.Context, dir, command string) (string, error) {
+	var c *exec.Cmd
+	if runtime.GOOS == "windows" {
+		f, err := os.CreateTemp("", "orch-gate-*.cmd")
+		if err != nil {
+			return "", fmt.Errorf("gate: create temp .cmd: %w", err)
+		}
+		path := f.Name()
+		defer os.Remove(path)
+		defer f.Close()
+		if _, err := f.WriteString(command + "\r\n"); err != nil {
+			return "", fmt.Errorf("gate: write temp .cmd: %w", err)
+		}
+		c = exec.CommandContext(ctx, "cmd", "/d", "/c", path)
+	} else {
+		c = exec.CommandContext(ctx, "sh", "-c", command)
 	}
+	c.Dir = dir
 	buf := &strings.Builder{}
-	cmd.Stdout = buf
-	cmd.Stderr = buf
-	err := cmd.Run()
+	c.Stdout = buf
+	c.Stderr = buf
+	err := c.Run()
 	return buf.String(), err
 }

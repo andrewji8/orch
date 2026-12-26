@@ -1,0 +1,1 @@
+You have exactly ONE task: use your write tool to create a file named REPORT.md in the current working directory (C:\Users\chen\fftaskD). Its content must be exactly two lines: line 1 "# dsh smoke report", line 2 "dsh smoke ok". Create only REPORT.md, nothing else, then stop.

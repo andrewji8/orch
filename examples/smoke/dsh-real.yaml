@@ -1,0 +1,25 @@
+# O3 dsh smoke fixture: a real dsh headless worker writes REPORT.md under a
+# C: drive working directory (dsh's inner sandbox fails ACL checks on D:),
+# then the dual-criteria completion check passes only when the process exits
+# 0 AND REPORT.md exists. The gate re-checks the marker line so a stale or
+# empty REPORT.md from a previous run cannot pass.
+#
+# Run from the repository root:
+#   orch run examples/smoke/dsh-real.yaml --state memory
+#
+# The magpie gateway (127.0.0.1:3425) must be running: dsh routes its
+# k-exaone model through it.
+
+run: smoke-dsh
+repo: orch.smoke
+
+tasks:
+  - id: report
+    cwd: C:\Users\chen\fftaskD
+    agent:
+      kind: dsh
+      model: magpie/k-exaone
+    prompt_file: examples/smoke/prompts/dsh-report.txt
+    budget: 20
+    gates:
+      - cmd: 'type REPORT.md >nul && findstr /i "dsh smoke ok" REPORT.md >nul'
