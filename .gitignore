@@ -1,0 +1,7 @@
+orch.exe
+orch.state
+orch.state-wal
+orch.state-shm
+.gocache/
+testwork/
+orchprobe.exe
