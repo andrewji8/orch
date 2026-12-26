@@ -166,7 +166,7 @@ func executeRun(yamlPath string, store state.Store) int {
 	eng := &engine.Engine{
 		Store:    store,
 		Gates:    gate.NewCmd(),
-		Registry: engine.NewRegistry(&adapter.Fake{}),
+		Registry: engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}),
 	}
 	for i := 0; i < maxTicks; i++ {
 		changed, err := eng.Tick(ctx, run.ID)

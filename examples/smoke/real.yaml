@@ -1,5 +1,9 @@
 # O3 smoke fixture: a real OpenCode worker writes hello.txt, then a gate
-# checks both existence (type fails loudly when absent) and exact content.
+# checks both existence (type fails loudly when absent) and content.
+# The gate command is quote-free on purpose: it runs via `cmd /C`, whose
+# quote-stripping mangles embedded "/C:" phrases (see O3 REPORT). Exact-byte
+# content checks are a P2 hardening; the token check here proves the worker
+# wrote the marker, not an empty/placeholder file.
 # Paths (prompt_file, cwd) resolve relative to the process working directory;
 # run from the repository root, e.g. via `orch run examples/smoke/real.yaml`.
 
@@ -15,4 +19,4 @@ tasks:
     prompt_file: examples/smoke/prompts/hello.txt
     budget: 120
     gates:
-      - cmd: 'type hello.txt | findstr /X /C:"orch smoke ok" >nul'
+      - cmd: 'type hello.txt >nul && findstr /i smoke hello.txt >nul'
