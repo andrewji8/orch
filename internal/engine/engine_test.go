@@ -389,3 +389,39 @@ func TestStaleRunningTaskIsRequeued(t *testing.T) {
 		t.Fatalf("run state = %q, want done", run.State)
 	}
 }
+
+// TestFailedRunRevivesWhenRequeued: RunFailed is not final. Re-queueing a
+// failed task (or re-ticking with work left) must be able to lift the run
+// back to running and then to done, so a recovered worker run never stays
+// labelled "failed" on the dashboard after it converges.
+func TestFailedRunRevivesWhenRequeued(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(adapter),
+	}
+	// Simulate a persisted failed run whose task was just flipped back to
+	// queued (`orch task <run> <task> queued`).
+	mustRun(t, store, &core.Run{
+		ID:    "revive",
+		State: core.RunFailed,
+		Tasks: []core.Task{
+			{ID: "t", Agent: core.AgentSpec{Kind: "fake"}, State: core.TaskQueued,
+				Gates: []core.GateSpec{{Cmd: "probe"}}},
+		},
+	})
+
+	runToFixedPoint(t, eng, "revive")
+
+	if got := loadTask(t, store, "revive", "t").State; got != core.TaskDone {
+		t.Fatalf("task state = %q, want done", got)
+	}
+	if adapter.runs["t"] != 1 {
+		t.Fatalf("adapter runs[t] = %d, want 1", adapter.runs["t"])
+	}
+	if run, _ := store.LoadRun(context.Background(), "revive"); run.State != core.RunDone {
+		t.Fatalf("run state = %q, want done (revived from failed)", run.State)
+	}
+}

@@ -191,8 +191,11 @@ func (e *Engine) depsDone(run *core.Run, t *core.Task) bool {
 }
 
 func (e *Engine) rollup(run *core.Run, changed *bool) {
+	// RunDone is the only truly terminal state. RunFailed is revivable:
+	// re-queueing a failed task (`orch task ... queued`) must be able to
+	// lift the run back to running/done on the next tick.
 	switch run.State {
-	case core.RunDone, core.RunFailed:
+	case core.RunDone:
 		return
 	}
 	anyBlocked, anyFailed, allDone := false, false, true
@@ -227,7 +230,8 @@ func (e *Engine) rollup(run *core.Run, changed *bool) {
 			*changed = true
 		}
 	default:
-		if run.State == core.RunCreated {
+		// A live (or re-queued) task revives a failed run as well as a fresh one.
+		if run.State == core.RunCreated || run.State == core.RunFailed {
 			run.State = core.RunRunning
 			*changed = true
 		}

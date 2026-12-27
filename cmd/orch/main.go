@@ -223,7 +223,9 @@ func executeRun(yamlPath string, store state.Store) int {
 	switch {
 	case loadErr == nil:
 		// Resume: keep the stored snapshot; the YAML only named the run.
-		if existing.State == core.RunDone || existing.State == core.RunFailed {
+		// Only a done run is final; a failed run may carry re-queued tasks and
+		// is re-driven below instead of being re-printed and short-circuited.
+		if existing.State == core.RunDone {
 			printRun(existing)
 			printEvents(store, existing.ID)
 			return runExitCode(existing.State)
