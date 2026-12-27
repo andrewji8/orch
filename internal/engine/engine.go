@@ -65,11 +65,20 @@ func (e *Engine) Tick(ctx context.Context, runID string) (bool, error) {
 
 func (e *Engine) tickRun(ctx context.Context, run *core.Run) bool {
 	changed := false
-	// Normalise: a freshly-loaded task has the zero-value state; treat it as queued.
+	// Normalise a freshly-loaded snapshot. A task sitting in `running` can only
+	// survive a process death: `orch run` is the worker supervisor, so when it
+	// goes away so do its workers. Re-queue stale running tasks (and empty
+	// ones) so a resumed run re-dispatches them instead of showing a task that
+	// is "running" forever with no worker behind it.
 	for i := range run.Tasks {
-		if run.Tasks[i].State == "" {
+		switch run.Tasks[i].State {
+		case "":
 			run.Tasks[i].State = core.TaskQueued
 			changed = true
+		case core.TaskRunning:
+			run.Tasks[i].State = core.TaskQueued
+			changed = true
+			e.event(ctx, run, "task_requeued", run.Tasks[i].ID, "stale running state from a crashed orchestrator")
 		}
 	}
 	for i := range run.Tasks {
@@ -83,6 +92,11 @@ func (e *Engine) tickRun(ctx context.Context, run *core.Run) bool {
 			changed = true
 			adapter := e.adapterFor(t)
 			e.event(ctx, run, "task_spawn", t.ID, "adapter="+adapter.Name())
+			// Persist the running state before the (long, blocking) worker run
+			// so a live dashboard shows "running", not "queued", while the
+			// agent works. Best effort: the authoritative SaveRun is the one at
+			// the end of Tick, after Execute returns.
+			_ = e.Store.SaveRun(ctx, run)
 
 			stream := Stream{
 				Logf:     func(kind, msg string) { e.event(ctx, run, kind, t.ID, msg) },

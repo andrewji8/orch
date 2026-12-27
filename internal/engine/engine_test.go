@@ -350,3 +350,42 @@ func TestWorkerFailureFailsTask(t *testing.T) {
 		t.Fatalf("run state = %q, want failed", run.State)
 	}
 }
+
+// TestStaleRunningTaskIsRequeued: a task persisted as `running` can only mean
+// its orchestrator died mid-task (orch run is the supervisor; kill it and the
+// worker dies with it). A resumed engine must re-queue and re-dispatch such a
+// task rather than let it sit at `running` forever with no worker behind it.
+// This is the crash-recovery gap the dashboard's ghost "running" exposed.
+func TestStaleRunningTaskIsRequeued(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(adapter),
+	}
+	// Simulate a crash: the task was mid-flight (`running`) when the last
+	// orchestrator exited, and it was the only non-done task.
+	mustRun(t, store, &core.Run{
+		ID:    "crash",
+		State: core.RunRunning,
+		Tasks: []core.Task{
+			{ID: "ghost", Agent: core.AgentSpec{Kind: "fake"}, State: core.TaskRunning,
+				Gates: []core.GateSpec{{Cmd: "probe"}}},
+		},
+	})
+
+	runToFixedPoint(t, eng, "crash")
+
+	// The ghost task was re-queued, re-run (adapter counted it) and converged
+	// to done, not stranded at running.
+	if got := loadTask(t, store, "crash", "ghost").State; got != core.TaskDone {
+		t.Fatalf("ghost task state = %q, want done (re-queued + re-run)", got)
+	}
+	if adapter.runs["ghost"] != 1 {
+		t.Fatalf("adapter runs[ghost] = %d, want 1 (re-dispatched once)", adapter.runs["ghost"])
+	}
+	if run, _ := store.LoadRun(context.Background(), "crash"); run.State != core.RunDone {
+		t.Fatalf("run state = %q, want done", run.State)
+	}
+}
