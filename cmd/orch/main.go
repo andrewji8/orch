@@ -5,28 +5,36 @@
 // orch task <run-id> <task-id> <done|blocked|queued> [--artifact <path> ...]
 // orch list [--state sqlite|memory] [--state-path <path>]
 // orch events <run-id> [--after <seq>] [--state sqlite|memory] [--state-path <path>]
+// orch serve [--addr host:port] [--state sqlite|memory] [--state-path <path>]
 //
 // `orch run` registers a fresh DAG from the YAML when the run id is not yet
 // stored, and RESUMES the persisted run otherwise (the YAML never overwrites
 // stored task state, so a human-gated run can converge instead of re-running
 // every task). `orch resume` re-ticks a stored run, e.g. after a person has
-// released a human gate with `orch task ... done`.
+// released a human gate with `orch task ... done`. `orch serve` hosts the
+// embedded progress dashboard (run/task/gate states, event stream, and a
+// one-click human-gate approve button) plus a small JSON API.
 package main
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"orch/internal/adapter"
 	"orch/internal/core"
 	"orch/internal/engine"
 	"orch/internal/gate"
 	"orch/internal/state"
+	"orch/internal/webui"
 
 	"gopkg.in/yaml.v3"
 )
@@ -45,6 +53,7 @@ var usageText = `usage:
   orch task <run-id> <task-id> <done|blocked|queued> [--artifact <path> ...]
   orch list [--state sqlite|memory] [--state-path <path>]
   orch events <run-id> [--after <seq>] [--state sqlite|memory] [--state-path <path>]
+  orch serve [--addr host:port] [--state sqlite|memory] [--state-path <path>]
 
 state backends:
   sqlite (default)  persistent SQLite store from O1 (--state-path ./orch.state)
@@ -71,6 +80,8 @@ func dispatch(args []string) int {
 		return cliRun(args[1:])
 	case "resume":
 		return cliResume(args[1:])
+	case "serve":
+		return cliServe(args[1:])
 	case "task":
 		return cliTask(args[1:])
 	case "list":
@@ -229,12 +240,18 @@ func executeRun(yamlPath string, store state.Store) int {
 		return failf("load run: %v", loadErr)
 	}
 
-	eng := &engine.Engine{
+	return tickToFixedPoint(ctx, newEngine(store), store, spec.ID)
+}
+
+// newEngine builds the production engine: command gates plus the registered
+// worker adapters. Every entry point that drives the DAG uses it, so the
+// adapter set stays in one place.
+func newEngine(store state.Store) *engine.Engine {
+	return &engine.Engine{
 		Store:    store,
 		Gates:    gate.NewCmd(),
 		Registry: engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}),
 	}
-	return tickToFixedPoint(ctx, eng, store, spec.ID)
 }
 
 // tickToFixedPoint runs Tick until a full pass changes nothing (or the tick
@@ -298,12 +315,96 @@ func cliResume(args []string) int {
 	if code != 0 {
 		return code
 	}
-	eng := &engine.Engine{
-		Store:    store,
-		Gates:    gate.NewCmd(),
-		Registry: engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}),
+	return tickToFixedPoint(context.Background(), newEngine(store), store, runID)
+}
+
+// cliServe hosts the embedded progress dashboard. It binds the selected state
+// backend, wires the dashboard's approve endpoint to the same MarkApproved ->
+// tick loop as the CLI, and serves until Ctrl+C.
+func cliServe(args []string) int {
+	sel := defaultState()
+	addr := "127.0.0.1:8890"
+	for i := 0; i < len(args); i++ {
+		if consumed, fail := consumeStateFlag("serve", args, &i, &sel); fail != "" {
+			return usage(fail)
+		} else if consumed {
+			continue
+		}
+		arg := args[i]
+		switch {
+		case arg == "--addr":
+			i++
+			if i >= len(args) {
+				return usagef("serve: --addr requires a value")
+			}
+			addr = args[i]
+		case strings.HasPrefix(arg, "--addr="):
+			addr = strings.TrimPrefix(arg, "--addr=")
+		case strings.HasPrefix(arg, "-"):
+			return usagef("serve: unknown flag %q", arg)
+		default:
+			return usagef("serve: unexpected argument %q", arg)
+		}
 	}
-	return tickToFixedPoint(context.Background(), eng, store, runID)
+	store, code := openStore("serve", sel)
+	if code != 0 {
+		return code
+	}
+	eng := newEngine(store)
+	srv := &webui.Server{
+		Store: store,
+		Approve: func(ctx context.Context, runID, taskID string) (string, error) {
+			return approveRunTask(ctx, store, eng, runID, taskID)
+		},
+	}
+	httpServer := &http.Server{Addr: addr, Handler: srv.Handler()}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+	fmt.Printf("orch dashboard: http://%s\n", addr)
+	fmt.Printf("state backend: %s %s\n", sel.backend, sel.path)
+	fmt.Printf("press Ctrl+C to stop\n")
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return failf("serve: %v", err)
+	}
+	_ = store.Close()
+	return 0
+}
+
+// approveRunTask releases a parked human gate and converges the run: record
+// the approval, then tick the engine to a fixed point. It returns the run's
+// resulting state. An unknown run surfaces state.ErrRunNotFound (the 404
+// path); an unknown task is a plain error.
+func approveRunTask(ctx context.Context, store state.Store, eng *engine.Engine, runID, taskID string) (string, error) {
+	run, err := store.LoadRun(ctx, runID)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := run.Task(taskID); !ok {
+		return "", fmt.Errorf("task %q not found in run %q", taskID, runID)
+	}
+	if err := store.MarkApproved(ctx, runID, taskID); err != nil {
+		return "", fmt.Errorf("record approval: %w", err)
+	}
+	for i := 0; i < maxTicks; i++ {
+		changed, err := eng.Tick(ctx, runID)
+		if err != nil {
+			return "", err
+		}
+		if !changed {
+			break
+		}
+	}
+	snap, err := store.LoadRun(ctx, runID)
+	if err != nil {
+		return "", err
+	}
+	return string(snap.State), nil
 }
 
 // cliTask implements `orch task`: direct human intervention on a stored task.

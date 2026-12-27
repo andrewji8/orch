@@ -150,6 +150,12 @@ func parseNum(s string) (float64, error) {
 // On other platforms we fall back to `sh -c`, which already owns its own
 // quote handling and does not suffer the same Go-escaping artefact.
 func runShell(ctx context.Context, dir, command string) (string, error) {
+	// An empty CWD means "the orchestrator's working directory"; nothing is
+	// created for it (MkdirAll("") errors on Windows, exec treats "" and
+	// "." the same).
+	if dir == "" {
+		dir = "."
+	}
 	// Ensure the gate's working directory exists. A task's CWD is normally a
 	// checked-out worktree; when a fixture points at a relative or not-yet
 	// created directory we create it so the gate (and any re-tick) can run

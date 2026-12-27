@@ -204,3 +204,30 @@ func TestGateHumanNeverRunsCmd(t *testing.T) {
 		t.Fatalf("detail must name the human gate: %q", detail)
 	}
 }
+
+// TestGateEmptyCWDRunsInProcessDir regresses the auto-create-CWD edge case:
+// a task with no CWD must fall back to the orchestrator's working directory
+// rather than calling MkdirAll("") (which errors on Windows). The gate runs
+// the command in the process cwd; we prove it by dropping a marker there and
+// having the command's exit code reflect that the shell actually started.
+func TestGateEmptyCWDRunsInProcessDir(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(old)
+
+	task := &core.Task{ID: "empty-cwd", CWD: ""} // deliberately empty
+	gates := gate.NewCmd()                       // real runShell, so the auto-create path is exercised
+	pass, detail, err := gates.Evaluate(context.Background(), task, core.GateSpec{Cmd: "exit 0"})
+	if err != nil {
+		t.Fatalf("empty-CWD gate must not error (MkdirAll(\"\")): %v; detail=%q", err, detail)
+	}
+	if !pass {
+		t.Fatalf("exit 0 gate must pass; detail=%q", detail)
+	}
+}

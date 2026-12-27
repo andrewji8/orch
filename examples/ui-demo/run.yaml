@@ -1,0 +1,35 @@
+# UI demo fixture: a two-task DAG where task c parks on a human gate, so
+# the dashboard can show the full lifecycle (queued -> running -> done) plus
+# the approve button on a parked task.
+#
+#   orch run examples/ui-demo/run.yaml --state sqlite
+#   orch serve
+#   # open http://127.0.0.1:8890 and click 通过审批 on task c
+#
+# All workers are fake; no agent is spawned.
+
+run: ui-demo
+repo: orch.ui-demo
+
+tasks:
+  - id: a
+    agent:
+      kind: fake
+    prompt_file: SPEC.md
+    gates:
+      - cmd: exit 0
+  - id: b
+    agent:
+      kind: fake
+    prompt_file: SPEC.md
+    gates:
+      - cmd: exit 0
+  - id: c
+    needs: [a, b]
+    agent:
+      kind: fake
+    prompt_file: SPEC.md
+    gates:
+      - cmd: exit 0
+      - human: true
+        human_target: REPORT.md

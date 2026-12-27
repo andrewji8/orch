@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>orch — 智能体工作进度</title>
+<style>
+:root{
+  --bg:#0e1116; --panel:#161b22; --panel2:#1c2330; --line:#2a3140;
+  --text:#e6edf3; --dim:#8b94a7; --acc:#4cc2ff;
+  --ok:#3fb950; --run:#4cc2ff; --wait:#d29922; --bad:#f85149; --idle:#6e7681;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+  font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif}
+header{display:flex;align-items:center;gap:14px;padding:14px 20px;
+  background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0;font-weight:600}
+header .sub{color:var(--dim);font-size:12px}
+header .live{margin-left:auto;font-size:12px;color:var(--dim)}
+header .live b{color:var(--acc)}
+main{display:grid;grid-template-columns:280px 1fr;gap:14px;padding:14px 20px;max-width:1280px;margin:0 auto}
+#runlist{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px;min-height:200px}
+#runlist h2,section h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--dim);margin:4px 4px 8px}
+.run-item{padding:8px 10px;border-radius:6px;cursor:pointer;margin-bottom:6px;border:1px solid transparent}
+.run-item:hover{background:var(--panel2)}
+.run-item.sel{background:var(--panel2);border-color:var(--acc)}
+.run-item .rid{font-weight:600}
+.run-item .meta{font-size:11px;color:var(--dim)}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:14px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);font-size:13px}
+th{color:var(--dim);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+tr:last-child td{border-bottom:none}
+.chip{display:inline-block;padding:1px 9px;border-radius:10px;font-size:11px;font-weight:600;letter-spacing:.02em}
+.chip.done{background:#123018;color:var(--ok)}
+.chip.running,.chip.queued,.chip.gate_pending{background:#0d2b3d;color:var(--run)}
+.chip.blocked,.chip.failed{background:#3d1418;color:var(--bad)}
+.chip.created{background:#21262e;color:var(--idle)}
+.chip.gate_pending{background:#3a2c0d}
+.chip.gate_pending::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;
+  background:var(--wait);margin-right:6px;animation:blink 1.2s infinite}
+@keyframes blink{50%{opacity:.35}}
+button.approve{background:var(--ok);color:#04260f;border:none;border-radius:6px;
+  padding:3px 12px;font-weight:700;font-size:12px;cursor:pointer}
+button.approve:hover{filter:brightness(1.1)}
+button.approve:disabled{opacity:.6;cursor:default}
+#events{font:12px/1.6 Consolas,"Cascadia Code",monospace;color:var(--dim);
+  max-height:320px;overflow:auto;background:var(--panel2);border-radius:6px;padding:10px}
+#events div{white-space:pre-wrap}
+#events .seq{color:#5a6478;margin-right:8px}
+#events .kind{color:var(--acc)}
+.empty{color:var(--dim);text-align:center;padding:40px 0;font-size:13px}
+#detail{min-width:0}
+</style>
+</head>
+<body>
+<header>
+  <h1>orch · 智能体工作进度</h1>
+  <span class="sub">run / task / gate 状态看板</span>
+  <span class="live">更新于 <b id="stamp">--</b></span>
+</header>
+<main>
+  <div id="runlist">
+    <h2>Runs</h2>
+    <div id="runs"><div class="empty">加载中…</div></div>
+  </div>
+  <div id="detail">
+    <section><h2>任务进度</h2>
+      <div id="tasks"><div class="empty">选择一个 run 查看任务</div></div>
+    </section>
+    <section><h2>事件流</h2>
+      <div id="events"><div class="empty">—</div></div>
+    </section>
+  </div>
+</main>
+<script>
+let selRun = null;
+
+async function jget(url){
+  const r = await fetch(url);
+  if(!r.ok) throw new Error(url + " -> HTTP " + r.status);
+  return r.json();
+}
+
+function esc(s){
+  const d = document.createElement("i");
+  d.textContent = s == null ? "" : String(s);
+  return d.innerHTML;
+}
+
+function chip(state){
+  const cls = ["done","running","queued","gate_pending","blocked","failed","created"]
+    .includes(state) ? state : "created";
+  return '<span class="chip ' + cls + '">' + esc(state) + "</span>";
+}
+
+function stateCount(run){
+  const c = {};
+  for(const t of run.tasks) c[t.state] = (c[t.state]||0)+1;
+  const parts = ["done","running","gate_pending","blocked","failed","queued","created"]
+    .filter(s=>c[s]).map(s=>s+"×"+c[s]);
+  return parts.join(" · ");
+}
+
+async function refreshRuns(){
+  let data;
+  try { data = await jget("/api/runs"); }
+  catch(e){ document.getElementById("runs").textContent = "无法连接后端：" + e.message; return; }
+  const box = document.getElementById("runs");
+  if(!data.runs || !data.runs.length){
+    box.innerHTML = '<div class="empty">还没有 run<br>（orch run / orch serve 之后出现）</div>';
+  } else {
+    box.innerHTML = data.runs.map(r =>
+      '<div class="run-item ' + (r.id===selRun?"sel":"") + '" data-id="' + esc(r.id) + '">' +
+      '<div class="rid">' + esc(r.id) + "</div>" +
+      '<div class="meta">' + chip(r.state) + " &nbsp;" + esc(stateCount(r)) +
+      (r.created_at ? " &nbsp;·&nbsp; " + esc(r.created_at) : "") + "</div>" +
+      "</div>").join("");
+    for(const el of box.querySelectorAll(".run-item"))
+      el.onclick = () => { selRun = el.dataset.id; refreshDetail(); };
+  }
+  document.getElementById("stamp").textContent = new Date().toLocaleTimeString();
+}
+
+async function refreshDetail(){
+  if(!selRun) return;
+  let d;
+  try { d = await jget("/api/runs/" + encodeURIComponent(selRun)); }
+  catch(e){ document.getElementById("tasks").textContent = "run 不可用：" + e.message; return; }
+  const r = d.run;
+  const rows = r.tasks.map(t => {
+    const needs = t.needs && t.needs.length ? " (需 " + t.needs.join(",") + ")" : "";
+    const arts = t.artifacts && t.artifacts.length ? "<br><span style='color:var(--dim);font-size:11px'>artifacts: " + esc(t.artifacts.join(" ")) + "</span>" : "";
+    let btn = "";
+    if(t.waiting_human){
+      btn = " <button class='approve' data-run='" + esc(r.id) + "' data-task='" + esc(t.id) + "'>通过审批</button>";
+    }
+    return "<tr><td><b>" + esc(t.id) + "</b>" + needs + arts + "</td>" +
+      "<td>" + chip(t.state) + btn + "</td>" +
+      "<td style='color:var(--dim)'>" + esc(t.agent_kind) +
+      (t.model ? " / " + esc(t.model) : "") + "</td>" +
+      "<td style='color:var(--dim)'>" + t.attempts + "</td></tr>";
+  }).join("");
+  document.getElementById("tasks").innerHTML =
+    "<table><thead><tr><th>任务</th><th>状态</th><th>agent / 模型</th><th>次数</th></tr></thead>" +
+    "<tbody>" + rows + "</tbody></table>" +
+    (r.repo ? "<div style='color:var(--dim);font-size:11px;margin-top:8px'>repo: " + esc(r.repo) + "</div>" : "");
+
+  document.querySelectorAll("button.approve").forEach(b => b.onclick = () => approve(b));
+
+  const ev = document.getElementById("events");
+  ev.innerHTML = (d.events||[]).map(e =>
+    "<div><span class='seq'>#" + e.seq + "</span>" +
+    (e.task_id ? "<span style='color:#8b94a7' class='kind'>[" + esc(e.task_id) + "]</span> " : "") +
+    "<span class='kind'>" + esc(e.kind) + "</span> " + esc(e.message) + "</div>").join("");
+  ev.scrollTop = ev.scrollHeight;
+}
+
+async function approve(btn){
+  btn.disabled = true;
+  btn.textContent = "审批中…";
+  try{
+    const r = await fetch("/api/runs/" + encodeURIComponent(btn.dataset.run) +
+      "/tasks/" + encodeURIComponent(btn.dataset.task) + "/approve",
+      {method:"POST"});
+    const body = await r.json().catch(()=>({}));
+    if(!r.ok){ alert("审批失败：HTTP " + r.status + " " + (body.error||"")); btn.disabled=false; btn.textContent="通过审批"; return; }
+    await refreshDetail();
+    await refreshRuns();
+  }catch(e){ alert("审批请求失败：" + e.message); btn.disabled=false; btn.textContent="通过审批"; }
+}
+
+// Poll: refresh the list always; refresh the selected detail too.
+async function tick(){
+  await refreshRuns();
+  if(selRun) await refreshDetail();
+}
+tick();
+setInterval(tick, 2500);
+</script>
+</body>
+</html>
