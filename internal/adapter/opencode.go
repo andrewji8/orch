@@ -6,16 +6,27 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"orch/internal/core"
 	"orch/internal/engine"
 )
 
-// opencodeBinary is the Windows build of OpenCode shipped with this repo's
-// toolchain; see SPEC.md. On a POSIX host the same argv shape works with the
-// opencode on PATH — only the executable default differs.
-const opencodeBinary = `D:\OpenCode\OpenCode.exe`
+// opencodeBinaryDefault is the default OpenCode executable. It is a Windows
+// install convention, not a machine requirement: the ORCH_OPENCODE_BIN
+// environment variable overrides it (a PATH-looked-up or relocated binary),
+// keeping any single host path out of the code.
+const opencodeBinaryDefault = `D:\OpenCode\OpenCode.exe`
+
+// opencodeBinaryPath resolves the OpenCode executable, honouring the
+// ORCH_OPENCODE_BIN override.
+func opencodeBinaryPath() string {
+	if p := strings.TrimSpace(os.Getenv("ORCH_OPENCODE_BIN")); p != "" {
+		return p
+	}
+	return opencodeBinaryDefault
+}
 
 // OpencodeAdapter implements engine.Adapter for OpenCode's `run` subcommand.
 // OpenCode run is single-shot: finishing the process with a zero exit is the
@@ -41,7 +52,7 @@ func (a *OpencodeAdapter) Execute(ctx context.Context, t *core.Task, out engine.
 	if err != nil {
 		return err
 	}
-	cmd := []string{opencodeBinary, "run"}
+	cmd := []string{opencodeBinaryPath(), "run"}
 	if strings.TrimSpace(t.Agent.Model) != "" {
 		cmd = append(cmd, "--model", t.Agent.Model)
 	}

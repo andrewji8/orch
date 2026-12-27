@@ -259,7 +259,7 @@ func TestSQLiteApprovals(t *testing.T) {
 		t.Fatalf("SaveRun: %v", err)
 	}
 
-	approved, err := IsApproved(ctx, run.ID, "t-gate")
+	approved, err := st.IsApproved(ctx, run.ID, "t-gate")
 	if err != nil || approved {
 		t.Fatalf("IsApproved before approval = (%v, %v), want (false, nil)", approved, err)
 	}
@@ -271,19 +271,19 @@ func TestSQLiteApprovals(t *testing.T) {
 		run.ID, "t-manual", "2026-01-04T05:06:07+09:00"); err != nil {
 		t.Fatalf("insert approval row: %v", err)
 	}
-	approved, err = IsApproved(ctx, run.ID, "t-manual")
+	approved, err = st.IsApproved(ctx, run.ID, "t-manual")
 	if err != nil || !approved {
 		t.Fatalf("IsApproved after direct insert = (%v, %v), want (true, nil)", approved, err)
 	}
 
 	// MarkApproved is idempotent: repeated calls keep a single release row.
-	if err := MarkApproved(ctx, run.ID, "t-gate"); err != nil {
+	if err := st.MarkApproved(ctx, run.ID, "t-gate"); err != nil {
 		t.Fatalf("MarkApproved: %v", err)
 	}
-	if err := MarkApproved(ctx, run.ID, "t-gate"); err != nil {
+	if err := st.MarkApproved(ctx, run.ID, "t-gate"); err != nil {
 		t.Fatalf("MarkApproved again: %v", err)
 	}
-	approved, err = IsApproved(ctx, run.ID, "t-gate")
+	approved, err = st.IsApproved(ctx, run.ID, "t-gate")
 	if err != nil || !approved {
 		t.Fatalf("IsApproved after MarkApproved = (%v, %v), want (true, nil)", approved, err)
 	}
@@ -305,7 +305,7 @@ func TestSQLiteApprovals(t *testing.T) {
 	if !reflect.DeepEqual(got, run) {
 		t.Fatalf("approvals altered the run snapshot:\n got: %#v\nwant: %#v", got, run)
 	}
-	approved, err = IsApproved(ctx, run.ID, "missing-task")
+	approved, err = st.IsApproved(ctx, run.ID, "missing-task")
 	if err != nil || approved {
 		t.Fatalf("IsApproved unknown task = (%v, %v), want (false, nil)", approved, err)
 	}

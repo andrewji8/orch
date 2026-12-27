@@ -1,13 +1,16 @@
 // Command orch is the CLI entry point.
 //
 // orch run <run.yaml> [--state sqlite|memory] [--state-path <path>]
+// orch resume <run-id> [--state sqlite|memory] [--state-path <path>]
 // orch task <run-id> <task-id> <done|blocked|queued> [--artifact <path> ...]
 // orch list [--state sqlite|memory] [--state-path <path>]
 // orch events <run-id> [--after <seq>] [--state sqlite|memory] [--state-path <path>]
 //
-// The run command loads a YAML run, executes its task DAG with the fake
-// worker, evaluates gates, then prints the final state and the event tail.
-// Real agent adapters (dsh/opencode) land in O3 behind the same engine.
+// `orch run` registers a fresh DAG from the YAML when the run id is not yet
+// stored, and RESUMES the persisted run otherwise (the YAML never overwrites
+// stored task state, so a human-gated run can converge instead of re-running
+// every task). `orch resume` re-ticks a stored run, e.g. after a person has
+// released a human gate with `orch task ... done`.
 package main
 
 import (
@@ -38,6 +41,7 @@ const (
 
 var usageText = `usage:
   orch run <run.yaml> [--state sqlite|memory] [--state-path <path>]
+  orch resume <run-id> [--state sqlite|memory] [--state-path <path>]
   orch task <run-id> <task-id> <done|blocked|queued> [--artifact <path> ...]
   orch list [--state sqlite|memory] [--state-path <path>]
   orch events <run-id> [--after <seq>] [--state sqlite|memory] [--state-path <path>]
@@ -45,6 +49,12 @@ var usageText = `usage:
 state backends:
   sqlite (default)  persistent SQLite store from O1 (--state-path ./orch.state)
   memory            in-process store, useful for tests and manual runs
+
+run vs resume:
+  orch run    registers the DAG from the YAML if the run id is new, otherwise
+              resumes the stored run (task state is never reset from the YAML).
+  orch resume re-ticks a stored run to convergence; use it after ` + "`orch task ... done`" + `
+              has released a human gate so the run can reach done.
 `
 
 // main dispatches to a subcommand and exits with its status code.
@@ -59,6 +69,8 @@ func dispatch(args []string) int {
 	switch args[0] {
 	case "run":
 		return cliRun(args[1:])
+	case "resume":
+		return cliResume(args[1:])
 	case "task":
 		return cliTask(args[1:])
 	case "list":
@@ -82,7 +94,11 @@ func defaultState() cliState {
 
 // open converts the CLI selection into a Store.
 func (s cliState) open() (state.Store, error) {
-	return state.NewStore(s.backend, s.path)
+	store, err := state.NewStore(s.backend, s.path)
+	if err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 func (s cliState) validate() error {
@@ -97,28 +113,63 @@ func (s cliState) validate() error {
 	return nil
 }
 
-// cliRun implements `orch run`.
+// consumeStateFlag records a shared --state/--state-path flag into sel and
+// advances i past its value. It returns true when args[i] was a state flag
+// (caller continues), false when it is not (caller handles the arg itself).
+// fail is a non-empty usage-error message on a missing value.
+func consumeStateFlag(sub string, args []string, i *int, sel *cliState) (consumed bool, fail string) {
+	arg := args[*i]
+	switch {
+	case arg == "--state":
+		*i++
+		if *i >= len(args) {
+			return false, sub + ": --state requires a value"
+		}
+		sel.backend = args[*i]
+		return true, ""
+	case strings.HasPrefix(arg, "--state="):
+		sel.backend = strings.TrimPrefix(arg, "--state=")
+		return true, ""
+	case arg == "--state-path":
+		*i++
+		if *i >= len(args) {
+			return false, sub + ": --state-path requires a value"
+		}
+		sel.path = args[*i]
+		return true, ""
+	case strings.HasPrefix(arg, "--state-path="):
+		sel.path = strings.TrimPrefix(arg, "--state-path=")
+		return true, ""
+	default:
+		return false, ""
+	}
+}
+
+// openStore validates and opens the selected backend.
+func openStore(sub string, sel cliState) (state.Store, int) {
+	if err := sel.validate(); err != nil {
+		return nil, failf("%v", err)
+	}
+	store, err := sel.open()
+	if err != nil {
+		return nil, failf("%v", err)
+	}
+	return store, 0
+}
+
+// cliRun implements `orch run`: register-or-resume a DAG and drive it to a
+// fixed point.
 func cliRun(args []string) int {
 	sel := defaultState()
 	yamlPath := ""
 	for i := 0; i < len(args); i++ {
-		switch arg := args[i]; {
-		case arg == "--state":
-			i++
-			if i == len(args) {
-				return usagef("run: --state requires a value")
-			}
-			sel.backend = args[i]
-		case strings.HasPrefix(arg, "--state="):
-			sel.backend = strings.TrimPrefix(arg, "--state=")
-		case strings.HasPrefix(arg, "--state-path="):
-			sel.path = strings.TrimPrefix(arg, "--state-path=")
-		case arg == "--state-path":
-			i++
-			if i == len(args) {
-				return usagef("run: --state-path requires a value")
-			}
-			sel.path = args[i]
+		if consumed, fail := consumeStateFlag("run", args, &i, &sel); fail != "" {
+			return usage(fail)
+		} else if consumed {
+			continue
+		}
+		arg := args[i]
+		switch {
 		case strings.HasPrefix(arg, "-"):
 			return usagef("run: unknown flag %q", arg)
 		default:
@@ -131,36 +182,51 @@ func cliRun(args []string) int {
 	if yamlPath == "" {
 		return usagef("run: missing run.yaml argument")
 	}
-	if err := sel.validate(); err != nil {
-		return failf("%v", err)
-	}
-	store, err := sel.open()
-	if err != nil {
-		return failf("%v", err)
+	store, code := openStore("run", sel)
+	if code != 0 {
+		return code
 	}
 	return executeRun(yamlPath, store)
 }
 
-// executeRun preserves the P0 forward-tick loop and renders its result.
+// executeRun preserves the P0 forward-tick loop and renders its result. When
+// the run id is already stored it resumes from the persisted task states (the
+// YAML is NOT written back over them); otherwise it registers the DAG from the
+// YAML first. This is what lets a human-gated run converge instead of
+// re-spawning every worker.
 func executeRun(yamlPath string, store state.Store) int {
 	data, err := os.ReadFile(yamlPath)
 	if err != nil {
 		return failf("read %s: %v", yamlPath, err)
 	}
-	var run core.Run
-	if err := yaml.Unmarshal(data, &run); err != nil {
+	var spec core.Run
+	if err := yaml.Unmarshal(data, &spec); err != nil {
 		return failf("parse %s: %v", yamlPath, err)
 	}
-	if run.ID == "" {
-		run.ID = filepath.Base(yamlPath)
-	}
-	if run.State == "" {
-		run.State = core.RunCreated
+	if spec.ID == "" {
+		spec.ID = filepath.Base(yamlPath)
 	}
 
 	ctx := context.Background()
-	if err := store.SaveRun(ctx, &run); err != nil {
-		return failf("save run: %v", err)
+	existing, loadErr := store.LoadRun(ctx, spec.ID)
+	switch {
+	case loadErr == nil:
+		// Resume: keep the stored snapshot; the YAML only named the run.
+		if existing.State == core.RunDone || existing.State == core.RunFailed {
+			printRun(existing)
+			printEvents(store, existing.ID)
+			return runExitCode(existing.State)
+		}
+	case errors.Is(loadErr, state.ErrRunNotFound):
+		// Fresh run: register the DAG from the YAML.
+		if spec.State == "" {
+			spec.State = core.RunCreated
+		}
+		if err := store.SaveRun(ctx, &spec); err != nil {
+			return failf("save run: %v", err)
+		}
+	default:
+		return failf("load run: %v", loadErr)
 	}
 
 	eng := &engine.Engine{
@@ -168,8 +234,14 @@ func executeRun(yamlPath string, store state.Store) int {
 		Gates:    gate.NewCmd(),
 		Registry: engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}),
 	}
+	return tickToFixedPoint(ctx, eng, store, spec.ID)
+}
+
+// tickToFixedPoint runs Tick until a full pass changes nothing (or the tick
+// budget is exhausted), then prints the converged snapshot and the event tail.
+func tickToFixedPoint(ctx context.Context, eng *engine.Engine, store state.Store, runID string) int {
 	for i := 0; i < maxTicks; i++ {
-		changed, err := eng.Tick(ctx, run.ID)
+		changed, err := eng.Tick(ctx, runID)
 		if err != nil {
 			return failf("engine tick: %v", err)
 		}
@@ -177,19 +249,61 @@ func executeRun(yamlPath string, store state.Store) int {
 			break
 		}
 	}
-
-	snap, err := store.LoadRun(ctx, run.ID)
+	snap, err := store.LoadRun(ctx, runID)
 	if err != nil {
 		return failf("load run: %v", err)
 	}
 	printRun(snap)
-	if events, err := store.EventsSince(ctx, snap.ID, 0); err == nil {
-		printEventTail(events)
-	}
-	if snap.State == core.RunGated || snap.State == core.RunFailed {
+	printEvents(store, snap.ID)
+	return runExitCode(snap.State)
+}
+
+// runExitCode maps a run state to a CLI exit status: only a clean done is 0.
+func runExitCode(s core.RunState) int {
+	switch s {
+	case core.RunDone:
+		return 0
+	default:
 		return 1
 	}
-	return 0
+}
+
+// cliResume re-ticks a stored run to convergence. It is the second half of the
+// human-gate loop: after a person approves a gate with `orch task ... done`,
+// `orch resume` drives the DAG forward without ever re-reading a YAML.
+func cliResume(args []string) int {
+	sel := defaultState()
+	runID := ""
+	for i := 0; i < len(args); i++ {
+		if consumed, fail := consumeStateFlag("resume", args, &i, &sel); fail != "" {
+			return usage(fail)
+		} else if consumed {
+			continue
+		}
+		arg := args[i]
+		switch {
+		case strings.HasPrefix(arg, "-"):
+			return usagef("resume: unknown flag %q", arg)
+		default:
+			if runID != "" {
+				return usagef("resume: unexpected argument %q", arg)
+			}
+			runID = arg
+		}
+	}
+	if runID == "" {
+		return usagef("resume: missing run-id")
+	}
+	store, code := openStore("resume", sel)
+	if code != 0 {
+		return code
+	}
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    gate.NewCmd(),
+		Registry: engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}),
+	}
+	return tickToFixedPoint(context.Background(), eng, store, runID)
 }
 
 // cliTask implements `orch task`: direct human intervention on a stored task.
@@ -198,26 +312,16 @@ func cliTask(args []string) int {
 	positionals := make([]string, 0, 3)
 	artifacts := []string{}
 	for i := 0; i < len(args); i++ {
-		switch arg := args[i]; {
-		case arg == "--state":
-			i++
-			if i == len(args) {
-				return usagef("task: --state requires a value")
-			}
-			sel.backend = args[i]
-		case strings.HasPrefix(arg, "--state="):
-			sel.backend = strings.TrimPrefix(arg, "--state=")
-		case arg == "--state-path":
-			i++
-			if i == len(args) {
-				return usagef("task: --state-path requires a value")
-			}
-			sel.path = args[i]
-		case strings.HasPrefix(arg, "--state-path="):
-			sel.path = strings.TrimPrefix(arg, "--state-path=")
+		if consumed, fail := consumeStateFlag("task", args, &i, &sel); fail != "" {
+			return usage(fail)
+		} else if consumed {
+			continue
+		}
+		arg := args[i]
+		switch {
 		case arg == "--artifact":
 			i++
-			if i == len(args) {
+			if i >= len(args) {
 				return usagef("task: --artifact requires a value")
 			}
 			artifacts = append(artifacts, args[i])
@@ -239,12 +343,9 @@ func cliTask(args []string) int {
 	if len(artifacts) > 0 && next != core.TaskDone {
 		return usagef("task: --artifact only applies to a done transition")
 	}
-	if err := sel.validate(); err != nil {
-		return failf("%v", err)
-	}
-	store, err := sel.open()
-	if err != nil {
-		return failf("%v", err)
+	store, code := openStore("task", sel)
+	if code != 0 {
+		return code
 	}
 	task, err := setTaskState(context.Background(), store, positionals[0], positionals[1], next, artifacts)
 	if err != nil {
@@ -272,6 +373,8 @@ func transitionState(value string) (core.TaskState, bool) {
 }
 
 // setTaskState loads the run, applies one task transition, and persists it.
+// A done transition also records the human-gate approval so the engine can
+// close the loop on the next Tick.
 func setTaskState(ctx context.Context, store state.Store, runID, taskID string, next core.TaskState, artifacts []string) (core.Task, error) {
 	var task core.Task
 	run, err := store.LoadRun(ctx, runID)
@@ -289,6 +392,9 @@ func setTaskState(ctx context.Context, store state.Store, runID, taskID string, 
 				return task, errors.New("artifact path must not be empty")
 			}
 			task.Artifacts = append(task.Artifacts, artifact)
+		}
+		if err := store.MarkApproved(ctx, runID, taskID); err != nil {
+			return task, fmt.Errorf("record approval: %w", err)
 		}
 	}
 	task.State = next
@@ -308,33 +414,19 @@ func setTaskState(ctx context.Context, store state.Store, runID, taskID string, 
 func cliList(args []string) int {
 	sel := defaultState()
 	for i := 0; i < len(args); i++ {
-		switch arg := args[i]; {
-		case arg == "--state":
-			i++
-			if i == len(args) {
-				return usagef("list: --state requires a value")
-			}
-			sel.backend = args[i]
-		case strings.HasPrefix(arg, "--state="):
-			sel.backend = strings.TrimPrefix(arg, "--state=")
-		case arg == "--state-path":
-			i++
-			if i == len(args) {
-				return usagef("list: --state-path requires a value")
-			}
-			sel.path = args[i]
-		case strings.HasPrefix(arg, "--state-path="):
-			sel.path = strings.TrimPrefix(arg, "--state-path=")
-		default:
-			return usagef("list: unknown argument %q", arg)
+		if consumed, fail := consumeStateFlag("list", args, &i, &sel); fail != "" {
+			return usage(fail)
+		} else if consumed {
+			continue
 		}
+		if strings.HasPrefix(args[i], "-") {
+			return usagef("list: unknown flag %q", args[i])
+		}
+		return usagef("list: unexpected argument %q", args[i])
 	}
-	if err := sel.validate(); err != nil {
-		return failf("%v", err)
-	}
-	store, err := sel.open()
-	if err != nil {
-		return failf("%v", err)
+	store, code := openStore("list", sel)
+	if code != 0 {
+		return code
 	}
 	runs, err := store.ListRuns(context.Background())
 	if err != nil {
@@ -352,26 +444,16 @@ func cliEvents(args []string) int {
 	runID := ""
 	after := int64(0)
 	for i := 0; i < len(args); i++ {
-		switch arg := args[i]; {
-		case arg == "--state":
-			i++
-			if i == len(args) {
-				return usagef("events: --state requires a value")
-			}
-			sel.backend = args[i]
-		case strings.HasPrefix(arg, "--state="):
-			sel.backend = strings.TrimPrefix(arg, "--state=")
-		case arg == "--state-path":
-			i++
-			if i == len(args) {
-				return usagef("events: --state-path requires a value")
-			}
-			sel.path = args[i]
-		case strings.HasPrefix(arg, "--state-path="):
-			sel.path = strings.TrimPrefix(arg, "--state-path=")
+		if consumed, fail := consumeStateFlag("events", args, &i, &sel); fail != "" {
+			return usage(fail)
+		} else if consumed {
+			continue
+		}
+		arg := args[i]
+		switch {
 		case arg == "--after":
 			i++
-			if i == len(args) {
+			if i >= len(args) {
 				return usagef("events: --after requires an integer sequence")
 			}
 			seq, err := strconv.ParseInt(args[i], 10, 64)
@@ -397,12 +479,9 @@ func cliEvents(args []string) int {
 	if runID == "" {
 		return usagef("events: missing run-id")
 	}
-	if err := sel.validate(); err != nil {
-		return failf("%v", err)
-	}
-	store, err := sel.open()
-	if err != nil {
-		return failf("%v", err)
+	store, code := openStore("events", sel)
+	if code != 0 {
+		return code
 	}
 	events, err := store.EventsSince(context.Background(), runID, after)
 	if err != nil {
@@ -410,6 +489,13 @@ func cliEvents(args []string) int {
 	}
 	printEventTail(events)
 	return 0
+}
+
+// printEvents is a convenience for the run/resume paths that already hold a store.
+func printEvents(store state.Store, runID string) {
+	if events, err := store.EventsSince(context.Background(), runID, 0); err == nil {
+		printEventTail(events)
+	}
 }
 
 func printRun(snap *core.Run) {
@@ -447,13 +533,7 @@ func failf(format string, args ...any) int {
 	return 1
 }
 
+// join renders a list of values as a comma-separated string (empty for none).
 func join(values []string) string {
-	out := ""
-	for i, value := range values {
-		if i > 0 {
-			out += ","
-		}
-		out += value
-	}
-	return out
+	return strings.Join(values, ",")
 }

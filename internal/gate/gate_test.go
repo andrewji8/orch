@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"orch/internal/core"
@@ -54,5 +55,152 @@ func TestGateNestedQuotesSurviveCmd(t *testing.T) {
 	}
 	if pass {
 		t.Fatalf("gate should fail when the quoted marker is absent; got detail=%q", detail)
+	}
+}
+
+// TestGateExpectOperators drives the Expect path through Evaluate with a
+// scripted RunShell, so the closed-bound (`>=` / `<=`) regression is covered
+// end to end and not only through the matchExpect unit table. No subprocess is
+// spawned: the fake runner returns the "key: value" lines a gate command would
+// print on stdout.
+func TestGateExpectOperators(t *testing.T) {
+	cases := []struct {
+		name    string
+		out     string
+		expect  map[string]string
+		pass    bool
+		wantErr bool
+		detail  string
+	}{
+		{
+			name:   "all expectations met",
+			out:    "ssim: 0.9955\npsnr: 41.2\n",
+			expect: map[string]string{"ssim": ">=0.99", "psnr": ">40"},
+			pass:   true,
+			detail: "cmd ok; 2 expect(s) met",
+		},
+		{
+			name:   "closed upper bound equal value passes",
+			out:    "ssim: 0.99\n",
+			expect: map[string]string{"ssim": "<=0.99"},
+			pass:   true,
+			detail: "cmd ok; 1 expect(s) met",
+		},
+		{
+			name:   "closed upper bound violated",
+			out:    "ssim: 0.9955\n",
+			expect: map[string]string{"ssim": "<=0.99"},
+			pass:   false,
+			detail: "ssim=0.9955 not <=0.99",
+		},
+		{
+			name:   "closed lower bound violated",
+			out:    "ssim: 0.80\n",
+			expect: map[string]string{"ssim": ">=0.99"},
+			pass:   false,
+			detail: "ssim=0.80 not >=0.99",
+		},
+		{
+			name:   "scientific notation closed bound",
+			out:    "diff: 0.0004\n",
+			expect: map[string]string{"diff": "<=1e-3"},
+			pass:   true,
+			detail: "cmd ok; 1 expect(s) met",
+		},
+		{
+			name:    "expect key missing from output is a gate error",
+			out:     "psnr: 41.2\n",
+			expect:  map[string]string{"ssim": ">=0.99"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var gotDir, gotCmd string
+			gates := gate.NewCmd()
+			gates.RunShell = func(ctx context.Context, d, command string) (string, error) {
+				gotDir, gotCmd = d, command
+				return tc.out, nil
+			}
+			task := &core.Task{ID: "expect-test", CWD: dir}
+
+			pass, detail, err := gates.Evaluate(context.Background(), task, core.GateSpec{
+				Cmd:    "probe",
+				Expect: tc.expect,
+			})
+			if gotCmd != "probe" || gotDir != dir {
+				t.Fatalf("RunShell got dir=%q command=%q, want dir=%q command=%q",
+					gotDir, gotCmd, dir, "probe")
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Evaluate returned no error; detail=%q", detail)
+				}
+				if pass {
+					t.Fatal("pass must be false when the gate could not be evaluated")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Evaluate returned error: %v", err)
+			}
+			if pass != tc.pass {
+				t.Fatalf("pass=%v, want %v (detail=%q)", pass, tc.pass, detail)
+			}
+			if detail != tc.detail {
+				t.Fatalf("detail=%q, want %q", detail, tc.detail)
+			}
+		})
+	}
+}
+
+// TestGateExitCodeIsAFailureNotAnError locks the contract the engine depends
+// on: a gate command that starts and exits non-zero is a gate FAILURE (the
+// task may retry or park as blocked) and not an evaluation error (which the
+// engine turns into a hard task failure).
+func TestGateExitCodeIsAFailureNotAnError(t *testing.T) {
+	task := &core.Task{ID: "exit-test", CWD: t.TempDir()}
+
+	pass, detail, err := gate.NewCmd().Evaluate(context.Background(), task, core.GateSpec{Cmd: "exit 3"})
+	if err != nil {
+		t.Fatalf("non-zero exit must not be an evaluation error: %v", err)
+	}
+	if pass {
+		t.Fatalf("exit 3 must fail the gate; detail=%q", detail)
+	}
+	if !strings.Contains(detail, "exit 3") {
+		t.Fatalf("detail must name the exit code: %q", detail)
+	}
+}
+
+// TestGateHumanNeverRunsCmd: a human gate is a pending marker, not a command
+// run. It must report not-passed without invoking the shell, so the engine
+// parks the task as blocked until `orch task done` releases it.
+func TestGateHumanNeverRunsCmd(t *testing.T) {
+	called := false
+	gates := gate.NewCmd()
+	gates.RunShell = func(ctx context.Context, dir, command string) (string, error) {
+		called = true
+		return "", nil
+	}
+	task := &core.Task{ID: "human-test", CWD: t.TempDir()}
+
+	pass, detail, err := gates.Evaluate(context.Background(), task, core.GateSpec{
+		Cmd:         "exit 0",
+		Human:       true,
+		HumanTarget: "REPORT.md",
+	})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if pass {
+		t.Fatal("a human gate must not pass on its own")
+	}
+	if called {
+		t.Fatal("a human gate must not run the gate command")
+	}
+	if !strings.Contains(detail, "human") {
+		t.Fatalf("detail must name the human gate: %q", detail)
 	}
 }

@@ -21,9 +21,10 @@ type Evaluator interface {
 	Evaluate(ctx context.Context, t *core.Task, g core.GateSpec) (pass bool, detail string, err error)
 }
 
-// Cmd is the default Evaluator: runs g.Cmd in the task's working directory,
-// passes on exit 0, and (when Expect is set) re-checks named outputs
-// produced under ORCH_GATE_OUT (a JSON file written by the gate command).
+// Cmd is the default Evaluator: it runs g.Cmd in the task's working directory
+// and passes on exit 0. When g.Expect is set, the gate command must print
+// "key: value" lines on stdout (one per expected key); each value is checked
+// against its operator (see matchExpect). A missing key is an evaluation error.
 type Cmd struct {
 	// RunShell lets tests override how a gate command string is executed in
 	// dir. It receives the full command and returns the combined output.
@@ -41,14 +42,10 @@ func (c *Cmd) Evaluate(ctx context.Context, t *core.Task, g core.GateSpec) (bool
 	if c.RunShell == nil {
 		c.RunShell = runShell
 	}
-	// /d disables AutoRun; /s makes cmd.exe strip only a single surrounding
-	// pair of quotes from the /c argument, so a gate command that embeds
-	// quotes (e.g. `findstr /i "orch smoke ok" f.txt`) survives intact
-	// instead of being mangled the way a bare `cmd /C` would peel it.
-	// The gate command is executed as a shell line inside the task's working
-	// directory. On Windows it is written to a temp .cmd file (see runShell)
-	// so embedded quotes survive cmd.exe verbatim instead of being mangled by
-	// Go's argv escaping.
+	// The gate command runs as a shell line inside the task's working
+	// directory. On Windows runShell writes it to a temp .cmd file (see
+	// below) so embedded quotes survive cmd.exe verbatim instead of being
+	// mangled by Go's argv escaping.
 	out, err := c.RunShell(ctx, t.CWD, g.Cmd)
 	if err != nil {
 		// nonzero exit → gate failed (not an evaluation error) unless
@@ -61,9 +58,9 @@ func (c *Cmd) Evaluate(ctx context.Context, t *core.Task, g core.GateSpec) (bool
 	}
 	if len(g.Expect) == 0 {
 		return true, "cmd ok", nil
-}
-	// expect checks: gate command may have written $ORCH_GATE_OUT (JSON)
-	// with numeric values; keep v1 minimal: re-run a probe file if present.
+	}
+	// expect checks: the gate command prints "key: value" lines on stdout
+	// (see readExpect); every key listed in g.Expect must satisfy its operand.
 	for key, want := range g.Expect {
 		v, err := readExpect(out, key)
 		if err != nil {
@@ -92,25 +89,28 @@ func readExpect(out, key string) (string, error) {
 	return "", fmt.Errorf("gate output has no %q value", key)
 }
 
+// matchExpect compares the value a gate printed with the expectation taken
+// from the YAML (e.g. ">0.999", ">=0.99", "<5", "<=1e-3", or a bare "0.95"
+// for exact equality).
+//
+// Operators are matched longest-first: ">=" must never be read as ">" followed
+// by the operand "=0.99" (that regression made every closed bound evaluate to
+// false because "=0.99" is not a number).
+//
+// Values that are not numeric on either side fall back to string equality
+// against the operand, whatever the operator was.
 func matchExpect(v, want string) (bool, error) {
 	op := ""
 	rest := want
 	switch {
-	case strings.HasPrefix(want, ">"):
-		op, rest = ">", want[1:]
-	case strings.HasPrefix(want, "<"):
-		op, rest = "<", want[1:]
 	case strings.HasPrefix(want, ">="):
 		op, rest = ">=", want[2:]
 	case strings.HasPrefix(want, "<="):
 		op, rest = "<=", want[2:]
-	default:
-		a, errA := parseNum(v)
-		b, errB := parseNum(rest)
-		if errA == nil && errB == nil {
-			return a == b, nil
-		}
-		return v == rest, nil
+	case strings.HasPrefix(want, ">"):
+		op, rest = ">", want[1:]
+	case strings.HasPrefix(want, "<"):
+		op, rest = "<", want[1:]
 	}
 	av, errA := parseNum(v)
 	bv, errB := parseNum(rest)
@@ -150,6 +150,18 @@ func parseNum(s string) (float64, error) {
 // On other platforms we fall back to `sh -c`, which already owns its own
 // quote handling and does not suffer the same Go-escaping artefact.
 func runShell(ctx context.Context, dir, command string) (string, error) {
+	// Ensure the gate's working directory exists. A task's CWD is normally a
+	// checked-out worktree; when a fixture points at a relative or not-yet
+	// created directory we create it so the gate (and any re-tick) can run
+	// there. Only a missing directory is auto-created — other errors are left
+	// to the command's own exit code.
+	if _, err := os.Stat(dir); err != nil && os.IsNotExist(err) {
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return "", mkErr
+		}
+	} else if err != nil {
+		return "", err
+	}
 	var c *exec.Cmd
 	if runtime.GOOS == "windows" {
 		f, err := os.CreateTemp("", "orch-gate-*.cmd")

@@ -7,11 +7,11 @@ package core
 type RunState string
 
 const (
-	RunCreated  RunState = "created"
-	RunRunning  RunState = "running"
-	RunGated    RunState = "gated" // some task blocked on human/retry
-	RunDone     RunState = "done"
-	RunFailed   RunState = "failed"
+	RunCreated RunState = "created"
+	RunRunning RunState = "running"
+	RunGated   RunState = "gated" // some task blocked on human/retry
+	RunDone    RunState = "done"
+	RunFailed  RunState = "failed"
 )
 
 // TaskState is the lifecycle of a task within a run.
@@ -29,8 +29,8 @@ const (
 // AgentSpec selects which agent adapter executes a task.
 type AgentSpec struct {
 	Kind  string   `yaml:"kind" json:"kind"` // dsh | opencode | cline | generic | fake
-	Model  string   `yaml:"model" json:"model"`
-	Args   []string `yaml:"args" json:"args,omitempty"`
+	Model string   `yaml:"model" json:"model"`
+	Args  []string `yaml:"args" json:"args,omitempty"`
 }
 
 // GateSpec is one acceptance gate for a task.
@@ -66,11 +66,11 @@ type Task struct {
 
 // Run is a named DAG of tasks plus its state.
 type Run struct {
-	ID        string  `yaml:"run" json:"id"`
-	Repo      string  `yaml:"repo" json:"repo,omitempty"`
-	CreatedAt string  `yaml:"-" json:"created_at,omitempty"`
+	ID        string   `yaml:"run" json:"id"`
+	Repo      string   `yaml:"repo" json:"repo,omitempty"`
+	CreatedAt string   `yaml:"-" json:"created_at,omitempty"`
 	State     RunState `json:"state"`
-	Tasks     []Task  `yaml:"tasks" json:"tasks"`
+	Tasks     []Task   `yaml:"tasks" json:"tasks"`
 }
 
 // Event is an immutable audit record in the run's tail log.

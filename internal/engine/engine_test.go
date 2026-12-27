@@ -1,0 +1,352 @@
+// Engine state-machine tests. The engine had zero coverage; these pin the
+// DAG ordering, gate retry/blocked/failed transitions, the human-gate
+// approval loop, and the no-rerun-when-done invariant the resume path relies
+// on. No real agent is spawned: the adapter and gate evaluator are both
+// scripted fakes.
+package engine_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"orch/internal/core"
+	"orch/internal/engine"
+	"orch/internal/state"
+)
+
+// fnGate is a scripted gate.Evaluator keyed on the task id.
+type fnGate struct {
+	fn func(ctx context.Context, t *core.Task, g core.GateSpec) (bool, string, error)
+}
+
+func (f *fnGate) Evaluate(ctx context.Context, t *core.Task, g core.GateSpec) (bool, string, error) {
+	return f.fn(ctx, t, g)
+}
+
+// autoPass passes every non-human gate immediately.
+func autoPass(ctx context.Context, t *core.Task, g core.GateSpec) (bool, string, error) {
+	if g.Human {
+		return false, "pending", nil
+	}
+	return true, "ok", nil
+}
+
+// recordingAdapter executes tasks and counts runs per task id.
+type recordingAdapter struct {
+	name  string
+	runs  map[string]int
+	fail  bool
+	art   string
+	order []string
+}
+
+func newRecordingAdapter(name string) *recordingAdapter {
+	return &recordingAdapter{name: name, runs: map[string]int{}}
+}
+
+func (a *recordingAdapter) Name() string { return a.name }
+
+func (a *recordingAdapter) Execute(ctx context.Context, t *core.Task, out engine.Stream) error {
+	a.runs[t.ID]++
+	a.order = append(a.order, t.ID)
+	if a.art != "" {
+		out.Artifact(a.art)
+	}
+	if a.fail {
+		return errors.New("worker crashed")
+	}
+	return nil
+}
+
+// runToFixedPoint ticks until a full pass changes nothing (or the budget runs
+// out), mirroring the CLI loop.
+func runToFixedPoint(t *testing.T, eng *engine.Engine, runID string) {
+	t.Helper()
+	for i := 0; i < 20; i++ {
+		changed, err := eng.Tick(context.Background(), runID)
+		if err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+		if !changed {
+			return
+		}
+	}
+	t.Fatalf("did not reach a fixed point within 20 ticks")
+}
+
+func mustRun(t *testing.T, store state.Store, run *core.Run) {
+	t.Helper()
+	if err := store.SaveRun(context.Background(), run); err != nil {
+		t.Fatalf("SaveRun: %v", err)
+	}
+}
+
+func loadTask(t *testing.T, store state.Store, runID, taskID string) core.Task {
+	t.Helper()
+	run, err := store.LoadRun(context.Background(), runID)
+	if err != nil {
+		t.Fatalf("LoadRun: %v", err)
+	}
+	task, ok := run.Task(taskID)
+	if !ok {
+		t.Fatalf("task %q not found", taskID)
+	}
+	return *task
+}
+
+// TestDAGDependencyOrder: c depends on a and b; a and b run first, c after
+// both have finished. All gates auto-pass, so the run converges to done.
+func TestDAGDependencyOrder(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(adapter),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "dag",
+		Tasks: []core.Task{
+			{ID: "c", Needs: []string{"a", "b"}, Agent: core.AgentSpec{Kind: "fake"}},
+			{ID: "a", Agent: core.AgentSpec{Kind: "fake"}},
+			{ID: "b", Agent: core.AgentSpec{Kind: "fake"}},
+		},
+	})
+	runToFixedPoint(t, eng, "dag")
+
+	if got := adapter.order; len(got) != 3 || got[2] != "c" {
+		t.Fatalf("c must run last; execution order was %v", got)
+	}
+	if adapter.runs["a"] != 1 || adapter.runs["b"] != 1 || adapter.runs["c"] != 1 {
+		t.Fatalf("each task should run exactly once; got %v", adapter.runs)
+	}
+	if got := loadTask(t, store, "dag", "c"); got.State != core.TaskDone {
+		t.Fatalf("c state = %q, want done", got.State)
+	}
+	run, _ := store.LoadRun(context.Background(), "dag")
+	if run.State != core.RunDone {
+		t.Fatalf("run state = %q, want done", run.State)
+	}
+}
+
+// TestGateRetryThenBlocked: an automatic gate that keeps failing with
+// MaxRetries=2 parks the task as blocked and the run as gated after the
+// attempts are exhausted.
+func TestGateRetryThenBlocked(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	// Always fail an automatic gate.
+	eng := &engine.Engine{
+		Store: store,
+		Gates: &fnGate{fn: func(ctx context.Context, t *core.Task, g core.GateSpec) (bool, string, error) {
+			return false, "auto gate failed", nil
+		}},
+		Registry: engine.NewRegistry(adapter),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "retry",
+		Tasks: []core.Task{{
+			ID:    "t",
+			Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{{Cmd: "probe", MaxRetries: 2}},
+		}},
+	})
+	runToFixedPoint(t, eng, "retry")
+
+	task := loadTask(t, store, "retry", "t")
+	if task.State != core.TaskBlocked {
+		t.Fatalf("task state = %q, want blocked", task.State)
+	}
+	if task.Attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", task.Attempts)
+	}
+	if adapter.runs["t"] != 2 {
+		t.Fatalf("worker ran %d times, want 2", adapter.runs["t"])
+	}
+	run, _ := store.LoadRun(context.Background(), "retry")
+	if run.State != core.RunGated {
+		t.Fatalf("run state = %q, want gated", run.State)
+	}
+}
+
+// TestGateErrorFailsTask: an evaluation error (not a gate failure) is a hard
+// task failure, and the run rolls up to failed.
+func TestGateErrorFailsTask(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store: store,
+		Gates: &fnGate{fn: func(ctx context.Context, t *core.Task, g core.GateSpec) (bool, string, error) {
+			return false, "", errors.New("gate could not run")
+		}},
+		Registry: engine.NewRegistry(adapter),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "gerr",
+		Tasks: []core.Task{{ID: "t", Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{{Cmd: "probe"}}}},
+	})
+	runToFixedPoint(t, eng, "gerr")
+
+	if got := loadTask(t, store, "gerr", "t").State; got != core.TaskFailed {
+		t.Fatalf("task state = %q, want failed", got)
+	}
+	run, _ := store.LoadRun(context.Background(), "gerr")
+	if run.State != core.RunFailed {
+		t.Fatalf("run state = %q, want failed", run.State)
+	}
+}
+
+// TestHumanGateClosedLoop: a human gate parks the task in gate_pending and the
+// run in gated. Once a person records approval (MarkApproved), a further tick
+// releases the gate and the run converges to done. This is the `orch task done`
+// → `orch resume` loop.
+func TestHumanGateClosedLoop(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(adapter),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "human",
+		Tasks: []core.Task{{
+			ID:    "review",
+			Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{{Cmd: "eyeball out.png", Human: true, HumanTarget: "out.png"}},
+		}},
+	})
+
+	// First convergence: the run parks gated, waiting on the human.
+	runToFixedPoint(t, eng, "human")
+	if got := loadTask(t, store, "human", "review").State; got != core.TaskGatePending {
+		t.Fatalf("task state = %q, want gate_pending (waiting on human)", got)
+	}
+	if run, _ := store.LoadRun(context.Background(), "human"); run.State != core.RunGated {
+		t.Fatalf("run state = %q, want gated", run.State)
+	}
+
+	// A person approves the gate; the engine must close the loop.
+	if err := store.MarkApproved(context.Background(), "human", "review"); err != nil {
+		t.Fatalf("MarkApproved: %v", err)
+	}
+	runToFixedPoint(t, eng, "human")
+
+	if got := loadTask(t, store, "human", "review").State; got != core.TaskDone {
+		t.Fatalf("after approval, task state = %q, want done", got)
+	}
+	if run, _ := store.LoadRun(context.Background(), "human"); run.State != core.RunDone {
+		t.Fatalf("after approval, run state = %q, want done", run.State)
+	}
+	// The worker itself must have run exactly once; approval only releases the gate.
+	if adapter.runs["review"] != 1 {
+		t.Fatalf("worker ran %d times, want 1", adapter.runs["review"])
+	}
+}
+
+// TestNoReRunWhenDone: a task already stored as done is not re-executed by a
+// subsequent Tick. This is the invariant `orch resume` depends on: re-ticking
+// a finished run must not re-spawn workers.
+func TestNoReRunWhenDone(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(adapter),
+	}
+	mustRun(t, store, &core.Run{
+		ID:    "done",
+		State: core.RunDone,
+		Tasks: []core.Task{{ID: "a", State: core.TaskDone, Agent: core.AgentSpec{Kind: "fake"}}},
+	})
+
+	changed, err := eng.Tick(context.Background(), "done")
+	if err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if changed {
+		t.Fatalf("a fully-done run must not report a state change")
+	}
+	if adapter.runs["a"] != 0 {
+		t.Fatalf("done task re-executed %d times; workers must not rerun", adapter.runs["a"])
+	}
+}
+
+// TestUnknownKindFallsBackToNoop: a task whose agent kind has no registered
+// adapter must not dead-lock or panic; it is treated as an instant done via the
+// fallback adapter and still clears its gates.
+func TestUnknownKindFallsBackToNoop(t *testing.T) {
+	store := state.NewMemory()
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(newRecordingAdapter("known")),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "noop",
+		Tasks: []core.Task{{ID: "x", Agent: core.AgentSpec{Kind: "does-not-exist"},
+			Gates: []core.GateSpec{{Cmd: "probe"}}}},
+	})
+	runToFixedPoint(t, eng, "noop")
+
+	if got := loadTask(t, store, "noop", "x").State; got != core.TaskDone {
+		t.Fatalf("task state = %q, want done via noop fallback", got)
+	}
+}
+
+// TestAdapterRoutingByKind: with two registered adapters, each task is routed
+// to the adapter named by its kind, not to a shared default.
+func TestAdapterRoutingByKind(t *testing.T) {
+	store := state.NewMemory()
+	a := newRecordingAdapter("a")
+	b := newRecordingAdapter("b")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(a, b),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "route",
+		Tasks: []core.Task{
+			{ID: "ta", Agent: core.AgentSpec{Kind: "a"}},
+			{ID: "tb", Agent: core.AgentSpec{Kind: "b"}},
+		},
+	})
+	runToFixedPoint(t, eng, "route")
+
+	if a.runs["ta"] != 1 || b.runs["tb"] != 1 {
+		t.Fatalf("routing broken: adapter a=%v adapter b=%v", a.runs, b.runs)
+	}
+	if a.runs["tb"] != 0 {
+		t.Fatalf("adapter a wrongly executed task tb: %v", a.runs)
+	}
+}
+
+// TestWorkerFailureFailsTask: when the adapter reports the worker could not
+// run, the task fails and the run fails.
+func TestWorkerFailureFailsTask(t *testing.T) {
+	store := state.NewMemory()
+	adapter := newRecordingAdapter("fake")
+	adapter.fail = true
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(adapter),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "wfail",
+		Tasks: []core.Task{{ID: "t", Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{{Cmd: "probe"}}}},
+	})
+	runToFixedPoint(t, eng, "wfail")
+
+	if got := loadTask(t, store, "wfail", "t").State; got != core.TaskFailed {
+		t.Fatalf("task state = %q, want failed", got)
+	}
+	if run, _ := store.LoadRun(context.Background(), "wfail"); run.State != core.RunFailed {
+		t.Fatalf("run state = %q, want failed", run.State)
+	}
+}

@@ -179,18 +179,16 @@ func emitArtifact(out engine.Stream, path string) {
 func reportState(dir string) (present bool, path string, statErr error) {
 	p := filepath.Join(dir, reportArtifact)
 	fi, err := os.Stat(p)
-	switch {
-	case err == nil && !fi.IsDir():
-		return true, p, nil
-	case err == nil && fi.IsDir():
-		return false, p, fmt.Errorf("path exists but is a directory")
-	case err != nil:
-		if os.IsNotExist(err) {
-			return false, p, nil
+	if err == nil {
+		if fi.IsDir() {
+			return false, p, fmt.Errorf("path exists but is a directory")
 		}
-		return false, p, err
+		return true, p, nil
 	}
-	return false, p, nil
+	if os.IsNotExist(err) {
+		return false, p, nil
+	}
+	return false, p, err
 }
 
 func classifyFailure(ctx context.Context, runErr error, budget int, who string) error {

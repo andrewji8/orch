@@ -1,12 +1,17 @@
 # P0 replay fixture: the real facefusion-rs M0-e orchestration,
 # with fake workers so the DAG + gates can be exercised without agents.
 # All gates auto-pass -> the run must reach "done".
+#
+# CWDs are relative to the orch process directory. Fake workers never touch
+# the filesystem and the gates are `exit 0`, so these are labels only; a gate
+# that needs the directory creates it on demand. Machine-specific C:/D: scenes
+# live in the real-agent smokes under examples/smoke/.
 run: facefusion-m0e
 repo: facefusion-rs
 tasks:
   - id: a
     branch: task-a-c
-    cwd: D:\aigo\orch\testwork\a
+    cwd: testwork/a
     agent:
       kind: fake
     prompt_file: SPEC.md
@@ -15,7 +20,7 @@ tasks:
       - cmd: exit 0
   - id: b
     branch: task-b
-    cwd: D:\aigo\orch\testwork\b
+    cwd: testwork/b
     agent:
       kind: fake
     prompt_file: SPEC.md
@@ -24,16 +29,14 @@ tasks:
   - id: c
     needs: [a, b]
     branch: task-c
-    cwd: D:\aigo\orch\testwork\c
+    cwd: testwork/c
     agent:
       kind: fake
     prompt_file: SPEC.md
     budget: 40
     gates:
       - cmd: exit 0
-    # Human gates demonstrate the "gated" terminal state:
-    #   - human: true
-    #     human_target: REPORT.md
-    # With a human gate present the run parks in "gated" and `orch task done`
-    # is what releases it (O2 wires that verb).
+    # Human gates demonstrate the "gated" terminal state: a human gate parks
+    # the run in "gated"; `orch task ... done` records the approval and
+    # `orch resume` re-ticks to done (the closed loop).
 

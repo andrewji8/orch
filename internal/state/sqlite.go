@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"sync"
 	"time"
 
 	"orch/internal/core"
@@ -21,45 +20,21 @@ type sqliteStore struct {
 	db *sql.DB
 }
 
-// The approval helpers are package-level because O2 calls them as
-// state.MarkApproved / state.IsApproved after opening a store. They bind to
-// the most recently opened SQLite database; every other call path goes through
-// the Store interface.
-var (
-	defaultDB   *sql.DB
-	defaultDBMu sync.Mutex
-)
-
-// MarkApproved records that the human gate for taskID in runID has been
-// explicitly released by a person. It is deliberately not consulted by the
-// engine but by the approval flow: O2's `orch task done` calls MarkApproved
-// first and then sets the task to done directly, keeping the engine unchanged.
-func MarkApproved(ctx context.Context, runID, taskID string) error {
-	db := currentDefaultDB()
-	if db == nil {
-		return fmt.Errorf("state: no SQLite store open; call NewSQLite or NewSQLiteAt first")
-	}
-	return markApproved(ctx, db, runID, taskID)
-}
-
-// IsApproved reports whether the human gate for (runID, taskID) has been
-// released. A missing row is not an error; it means the gate is still pending.
-func IsApproved(ctx context.Context, runID, taskID string) (bool, error) {
-	db := currentDefaultDB()
-	if db == nil {
-		return false, fmt.Errorf("state: no SQLite store open; call NewSQLite or NewSQLiteAt first")
-	}
-	return isApproved(ctx, db, runID, taskID)
-}
-
-// MarkApproved marks the human gate for a task as released.
+// MarkApproved marks the human gate for a task as released (idempotent).
 func (s *sqliteStore) MarkApproved(ctx context.Context, runID, taskID string) error {
 	return markApproved(ctx, s.db, runID, taskID)
 }
 
-// IsApproved reports whether the human gate for a task has been released.
+// IsApproved reports whether the human gate for a task has been released. A
+// missing row is not an error; it means the gate is still pending.
 func (s *sqliteStore) IsApproved(ctx context.Context, runID, taskID string) (bool, error) {
 	return isApproved(ctx, s.db, runID, taskID)
+}
+
+// Close releases the SQLite handle. A second Close is a no-op error, as
+// database/sql documents.
+func (s *sqliteStore) Close() error {
+	return s.db.Close()
 }
 
 func markApproved(ctx context.Context, db *sql.DB, runID, taskID string) error {
@@ -89,12 +64,6 @@ func isApproved(ctx context.Context, db *sql.DB, runID, taskID string) (bool, er
 	return true, nil
 }
 
-func currentDefaultDB() *sql.DB {
-	defaultDBMu.Lock()
-	defer defaultDBMu.Unlock()
-	return defaultDB
-}
-
 func openStore(ctx context.Context, path string) (*sqliteStore, error) {
 	db, err := openDatabase(ctx, path)
 	if err != nil {
@@ -105,9 +74,6 @@ func openStore(ctx context.Context, path string) (*sqliteStore, error) {
 		db.Close()
 		return nil, err
 	}
-	defaultDBMu.Lock()
-	defaultDB = db
-	defaultDBMu.Unlock()
 	return s, nil
 }
 
@@ -206,7 +172,7 @@ func (s *sqliteStore) LoadRun(ctx context.Context, id string) (*core.Run, error)
 	var payload string
 	err := s.db.QueryRowContext(ctx, `SELECT payload FROM runs WHERE id = ?`, id).Scan(&payload)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("run %q not found", id)
+		return nil, fmt.Errorf("run %q not found: %w", id, ErrRunNotFound)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("state: load run %q: %w", id, err)

@@ -3,6 +3,7 @@ package engine
 
 import (
 	"context"
+	"strconv"
 
 	"orch/internal/core"
 	"orch/internal/gate"
@@ -24,10 +25,10 @@ type Stream struct {
 	Artifact func(path string)
 }
 
-// Registry maps agent kinds to adapters.
+// Registry maps agent kinds to adapters. Unknown kinds fall back to the
+// no-op adapter so a partial run never dead-locks on a missing adapter.
 type Registry struct {
 	byKind map[string]Adapter
-	Generic Adapter
 }
 
 func NewRegistry(adapters ...Adapter) *Registry {
@@ -38,10 +39,13 @@ func NewRegistry(adapters ...Adapter) *Registry {
 	return r
 }
 
-// Engine binds a Store, a gate Evaluator and a Registry.
+// Engine binds a Store, a gate Evaluator and a Registry. Gates is the
+// gate.Evaluator interface (not a concrete type), so tests inject a scripted
+// evaluator and production wires gate.NewCmd() — the engine never names the
+// gate implementation.
 type Engine struct {
 	Store    state.Store
-	Gates    *gate.Cmd
+	Gates    gate.Evaluator
 	Registry *Registry
 }
 
@@ -78,22 +82,22 @@ func (e *Engine) tickRun(ctx context.Context, run *core.Run) bool {
 			t.State = core.TaskRunning
 			changed = true
 			adapter := e.adapterFor(t)
-			e.event(run, "task_spawn", t.ID, "adapter="+adapter.Name())
+			e.event(ctx, run, "task_spawn", t.ID, "adapter="+adapter.Name())
 
 			stream := Stream{
-				Logf:     func(kind, msg string) { e.event(run, kind, t.ID, msg) },
+				Logf:     func(kind, msg string) { e.event(ctx, run, kind, t.ID, msg) },
 				Artifact: func(p string) { t.Artifacts = append(t.Artifacts, p); changed = true },
 			}
 			if execErr := adapter.Execute(ctx, t, stream); execErr != nil {
 				t.State = core.TaskFailed
-				e.event(run, "task_fail", t.ID, execErr.Error())
+				e.event(ctx, run, "task_fail", t.ID, execErr.Error())
 				changed = true
 				continue
 			}
 			t.Attempts++
 			t.State = core.TaskGatePending
 			changed = true
-			e.event(run, "worker_done", t.ID, "attempts="+itoa(t.Attempts))
+			e.event(ctx, run, "worker_done", t.ID, "attempts="+strconv.Itoa(t.Attempts))
 			changed = e.gateTask(ctx, run, t) || changed
 
 		case core.TaskGatePending:
@@ -113,19 +117,39 @@ func (e *Engine) gateTask(ctx context.Context, run *core.Run, t *core.Task) bool
 		pass, detail, err := e.Gates.Evaluate(ctx, t, g)
 		if err != nil {
 			t.State = core.TaskFailed
-			e.event(run, "gate_error", t.ID, "gate: "+err.Error())
+			e.event(ctx, run, "gate_error", t.ID, "gate: "+err.Error())
 			return true
 		}
 		if pass {
-			e.event(run, "gate_pass", t.ID, detail)
+			e.event(ctx, run, "gate_pass", t.ID, detail)
 			continue
+		}
+		// A human gate is a human-in-the-loop checkpoint: the evaluator
+		// reports not-passed until a person releases it. Consult the store's
+		// approval record — `orch task ... done` calls MarkApproved — and
+		// treat an approved gate as satisfied. This closes the human-gate
+		// loop so a parked run can converge to done on the next Tick.
+		if g.Human {
+			approved, aerr := e.Store.IsApproved(ctx, run.ID, t.ID)
+			if aerr != nil {
+				t.State = core.TaskFailed
+				e.event(ctx, run, "gate_error", t.ID, "approval: "+aerr.Error())
+				return true
+			}
+			if approved {
+				e.event(ctx, run, "gate_pass", t.ID, "human gate released")
+				continue
+			}
+			// Not yet approved: keep the task in gate_pending; the run
+			// rolls up to gated so a human can intervene and re-tick.
+			return false
 		}
 		if g.MaxRetries > 0 && t.Attempts < g.MaxRetries {
 			t.State = core.TaskQueued
-			e.event(run, "gate_fail_retry", t.ID, detail)
+			e.event(ctx, run, "gate_fail_retry", t.ID, detail)
 		} else {
 			t.State = core.TaskBlocked
-			e.event(run, "gate_fail", t.ID, detail)
+			e.event(ctx, run, "gate_fail", t.ID, detail)
 		}
 		return true
 	}
@@ -137,10 +161,8 @@ func (e *Engine) adapterFor(t *core.Task) Adapter {
 	if a, ok := e.Registry.byKind[t.Agent.Kind]; ok && a != nil {
 		return a
 	}
-	if e.Registry.Generic != nil {
-		return e.Registry.Generic
-	}
-	// last-resort inline no-op so P0 always has a concrete adapter
+	// last-resort inline no-op so a partial run never dead-locks on a
+	// missing adapter.
 	return &noopAdapter{}
 }
 
@@ -165,7 +187,10 @@ func (e *Engine) rollup(run *core.Run, changed *bool) {
 		case core.TaskDone:
 		case core.TaskFailed:
 			anyFailed = true
-		case core.TaskBlocked:
+		case core.TaskBlocked, core.TaskGatePending:
+			// TaskBlocked is an exhausted auto gate; TaskGatePending
+			// persists only when a human gate is awaiting approval. Both
+			// hold the run in the gated state.
 			anyBlocked = true
 		default:
 			allDone = false
@@ -186,9 +211,6 @@ func (e *Engine) rollup(run *core.Run, changed *bool) {
 		if run.State != core.RunDone {
 			run.State = core.RunDone
 			*changed = true
-		} else if run.State == core.RunCreated {
-			run.State = core.RunRunning
-			*changed = true
 		}
 	default:
 		if run.State == core.RunCreated {
@@ -198,35 +220,13 @@ func (e *Engine) rollup(run *core.Run, changed *bool) {
 	}
 }
 
-func (e *Engine) event(run *core.Run, kind, taskID, msg string) {
-	_, _ = e.Store.AppendEvent(context.Background(), &core.Event{
+func (e *Engine) event(ctx context.Context, run *core.Run, kind, taskID, msg string) {
+	_, _ = e.Store.AppendEvent(ctx, &core.Event{
 		RunID: run.ID, Kind: kind, TaskID: taskID, Message: msg,
 	})
 }
 
-func itoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	var b [24]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
-}
-
-// noopAdapter is the P0 fallback when a kind has no registered adapter.
+// noopAdapter is the fallback when a kind has no registered adapter.
 type noopAdapter struct{}
 
 func (n *noopAdapter) Name() string { return "noop" }
