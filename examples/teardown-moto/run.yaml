@@ -1,0 +1,39 @@
+# Live battle: build a "four-stroke motorcycle engine simulator I can take
+# apart" with teardown, orchestrated by two DIFFERENT agents.
+#
+#   task author  -> dsh     : read SKILL.md + the v8 reference, author
+#                              sims/moto-shared + sims/moto-live, build the HTML
+#   task verify  -> opencode: depends on author; re-runs the build, fixes it
+#                              if the dsh build broke, appends a Verification
+#                              section to REPORT.md, then PARKS on a human gate
+#                              so you approve the finished sim from the dashboard.
+#
+# Run:   orch run examples\teardown-moto\run.yaml --state-path C:\Users\chen\orch-teardown.state
+# Watch: orch serve --state-path C:\Users\chen\orch-teardown.state   (http://127.0.0.1:8890)
+
+run: teardown-moto
+repo: teardown.moto
+
+tasks:
+  - id: author
+    cwd: C:\Users\chen\teardown-moto
+    agent:
+      kind: dsh
+      model: magpie/k-exaone
+    prompt_file: D:\aigo\orch\examples\teardown-moto\prompts\author.txt
+    budget: 0
+    gates:
+      - cmd: 'if not exist .\teardown-out\dist\moto-live.html exit /b 1'
+
+  - id: verify
+    needs: [author]
+    cwd: C:\Users\chen\teardown-moto
+    agent:
+      kind: opencode
+      model: magpie/k-exaone
+    prompt_file: D:\aigo\orch\examples\teardown-moto\prompts\verify.txt
+    budget: 0
+    gates:
+      - cmd: 'if not exist .\teardown-out\dist\moto-live.html exit /b 1'
+      - human: true
+        human_target: REPORT.md

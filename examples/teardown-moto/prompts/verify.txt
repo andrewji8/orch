@@ -1,0 +1,17 @@
+You are the build-verification agent for a teardown simulator at C:\Users\chen\teardown-moto. The author agent (dsh) created sims\moto-shared\ (kin.js, engine.js, live.js, console.js, stage.js) and sims\moto-live\main.js and built teardown-out\dist\moto-live.html, but two visible defects remain. FIRST read C:\Users\chen\teardown-moto\BUGNOTES.md. Defect A: the 3D viewport area is painted with the HUD accent red #d6182b instead of the pale grey gradient (#f3f3f4 to #dfe1e3) and the engine geometry is not visible. Defect B: the simulation is frozen (engine speed 0, crank 000 deg, idle auto-tour not advancing), most likely the first frame() call in live.js threw and broke the requestAnimationFrame chain.
+
+HARD CONSTRAINTS (a previous verify session crashed because of these — do not repeat them):
+1. The model behind you is k-exaone, TEXT-ONLY. Never attach, read, or send PNG/JPEG images to the model — any image in a request makes the gateway fail the whole session with 502 and you will die mid-task. Verify rendering with TEXT outputs only (DOM dumps, stderr logs, pixel counts printed as numbers).
+2. The shell is Windows PowerShell 5.1: `&&` and `||` are NOT valid separators — use `;`. Run node/chrome/git directly by path.
+3. Do not touch the v8/cessna/strandbeest examples. Keep edits to sims\moto-shared\*.js and sims\moto-live\main.js minimal.
+
+WORK ORDER:
+(1) Find the first real runtime error of the built HTML. Use headless Chrome with stderr capture and virtual-time so the animation loop actually runs:
+    & 'C:\Program Files\Google\Chrome\Application\chrome.exe' --headless --no-sandbox --disable-gpu --use-angle=swiftshader --enable-unsafe-swiftshader --hide-scrollbars --window-size=1600,900 --enable-logging=stderr --v=1 --virtual-time-budget=8000 --screenshot=C:\Users\chen\teardown-moto\.verify-shot.png 'file:///C:/Users/chen/teardown-moto/teardown-out/dist/moto-live.html' 2> C:\Users\chen\teardown-moto\.verify.stderr
+    then read C:\Users\chen\teardown-moto\.verify.stderr (it is a text file, do NOT open the PNG) and grep it for CONSOLE / Uncaught / error lines. If the stderr capture gives nothing, read live.js/stage.js directly and trace the first frame() call to find the exception.
+(2) Fix the root cause with minimal edits (suspects from BUGNOTES.md: a HUD element painted full-bleed with C.red; viewAtTime/VIEW_FN returning an undefined cam; integer crank-angle floor/step errors).
+(3) Rebuild: cd C:\Users\chen\teardown-moto; node sims/build.mjs moto-live  — it must print the dist path with no errors, and run node --check on each sims\moto-shared\*.js and sims\moto-live\main.js.
+(4) Verify the rebuilt HTML by TEXT only:
+    a. re-run the headless command above into fresh .verify-shot.png / .verify.stderr; confirm zero CONSOLE error lines in the new stderr;
+    b. pixel-count check (numbers only, never show the image to the model): run a PowerShell script that loads .verify-shot.png with [System.Drawing.Bitmap] (call [void][System.Reflection.Assembly]::LoadWithPartialName('System.Drawing') first), samples every 15px, and PRINTS counts of red-ish pixels (R>150,G<110,B<110) vs light-grey pixels (R,G,B all >180). A fixed viewport has <15% red in the centre; unfixed has ~69%.
+(5) Append a "Verification" section to C:\Users\chen\teardown-moto\REPORT.md: the exact build output line, final HTML size, the root-cause error you found and the fix, and confirmation the readouts advance while idle (cite the stderr/loop evidence you used).
