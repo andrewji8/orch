@@ -1,0 +1,124 @@
+# orch
+
+`orch` is a small, single-binary task orchestrator that drives a DAG of
+agent-backed tasks to a fixed point, with acceptance gates and a built-in
+progress dashboard. It is the "supervisor" half of a human-in-the-loop
+workflow: it spawns heavyweight agent workers (DeepSeek `dsh`, OpenCode, or a
+no-op `fake`), checks their output against command/expect gates, parks any task
+that needs a human, and converges once a person releases the gate — from the
+CLI or from the dashboard.
+
+The design goal is that the orchestrator is the *supervisor*: when the process
+goes away, its workers go with it, so a resumed run re-dispatches anything that
+was mid-flight rather than showing a task "running" forever.
+
+## Features
+
+- **DAG runs** defined in a small YAML file (tasks, `needs`, working dirs,
+  agent, budget, gates).
+- **Pluggable worker adapters** — `dsh`, `opencode`, `fake` — resolved through a
+  registry so the engine never names an agent.
+- **Acceptance gates** that run a shell command (exit 0 = pass) and optionally
+  check `expect` key/value pairs; a `human` gate parks the task for a person.
+- **Human-in-the-loop loop**: `orch task <run> <task> done` (or the dashboard
+  approve button) releases a parked gate; `orch resume` then drives the run to
+  convergence without re-reading the YAML.
+- **Durable state**: an embedded SQLite store (default) or an in-memory store.
+- **Concurrency guardrail**: a bounded worker slot so independent tasks
+  progress without exhausting local memory.
+- **Built-in dashboard** (`orch serve`): run/task/gate states, the event stream,
+  and a one-click human-gate approve button — all inside the single binary, no
+  third-party web dependencies.
+
+## Layout
+
+```
+cmd/orch/         CLI entry point (run / resume / task / list / events / serve)
+internal/core/    shared type contract: Run, Task, GateSpec, Event, states
+internal/engine/  the run → task → gate state machine and the adapter registry
+internal/gate/    command/expect gate evaluator (with a human-gate path)
+internal/adapter/ worker adapters: dsh, opencode, fake (+ shared subprocess plumbing)
+internal/state/   persistence boundary: in-memory reference store + SQLite store
+internal/webui/   embedded dashboard (page.html + JSON API)
+examples/         runnable YAML fixtures (smoke, ui-demo, …)
+docs/reports/     O1/O2/O3 delivery reports
+```
+
+## Build
+
+Requires Go 1.26+.
+
+```sh
+go build ./...
+go test ./...
+```
+
+No agent is spawned by the test suite: the adapter tests inject a fake runner
+and replay scripted outcomes.
+
+## Usage
+
+All commands accept `--state sqlite|memory` and `--state-path <path>`
+(default backend `sqlite`, default path `./orch.state`).
+
+```sh
+# Register a fresh DAG (or resume it if the run id is already stored) and
+# drive it to a fixed point:
+orch run examples/ui-demo/run.yaml --state sqlite
+
+# After a person releases a human gate (via the CLI or the dashboard),
+# drive the stored run forward without re-reading the YAML:
+orch resume ui-demo
+
+# Release one parked task by hand:
+orch task ui-demo c done
+
+# List stored runs and inspect one run's event tail:
+orch list
+orch events ui-demo
+
+# Host the dashboard at http://127.0.0.1:8890:
+orch serve
+```
+
+### Minimal run file
+
+```yaml
+run: demo
+repo: my.run
+
+tasks:
+  - id: a
+    agent:
+      kind: fake
+    prompt_file: SPEC.md
+    gates:
+      - cmd: exit 0
+  - id: c
+    needs: [a]
+    agent:
+      kind: fake
+    prompt_file: SPEC.md
+    gates:
+      - cmd: exit 0
+      - human: true            # parks here until a person approves
+        human_target: REPORT.md
+```
+
+See `examples/` for fixtures including a real OpenCode worker and a two-agent
+(`dsh` + `opencode`) teardown.
+
+## Notes / known limitations
+
+- **dsh multi-line prompts on Windows**: dsh's headless worker is reached
+  through the `npx.cmd` batch shim, whose line-oriented parsing truncates a
+  multi-line prompt at the first newline. Keep dsh prompt files on one line
+  (OpenCode, a native `.exe`, has no such limit). The dual-criteria check
+  (exit 0 **and** `REPORT.md`) is what surfaces this as a failed task instead
+  of a silent success.
+- **dsh working directory**: a task `cwd` starting with `D:` is rejected
+  fail-fast, because dsh's inner sandbox fails its ACL checks on `D:` worktrees.
+
+See `internal/adapter/README.md` for the full adapter contract, budget/kill
+semantics, and testing policy, and `docs/reports/` for the O1/O2/O3 delivery
+reports.
