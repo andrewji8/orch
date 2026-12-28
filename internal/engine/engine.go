@@ -43,10 +43,56 @@ func NewRegistry(adapters ...Adapter) *Registry {
 // gate.Evaluator interface (not a concrete type), so tests inject a scripted
 // evaluator and production wires gate.NewCmd() — the engine never names the
 // gate implementation.
+//
+// maxConcurrent bounds how many worker executions may be in flight at once.
+// Zero or negative means unbounded (the v1 engine is single-threaded, so this
+// is mainly a guardrail for future parallel execution and for callers that
+// re-enter Tick from multiple goroutines).
 type Engine struct {
 	Store    state.Store
 	Gates    gate.Evaluator
 	Registry *Registry
+
+	maxConcurrent int
+	sem           chan struct{}
+}
+
+// NewEngine builds an Engine with an optional concurrency guardrail. When
+// maxConcurrent is <= 0 the engine runs without a semaphore (v1 default,
+// single-threaded).
+func NewEngine(store state.Store, gates gate.Evaluator, registry *Registry, maxConcurrent int) *Engine {
+	e := &Engine{
+		Store:         store,
+		Gates:         gates,
+		Registry:      registry,
+		maxConcurrent: maxConcurrent,
+	}
+	if maxConcurrent > 0 {
+		e.sem = make(chan struct{}, maxConcurrent)
+	}
+	return e
+}
+
+// acquireWorker reserves a slot in the concurrency semaphore. It is a no-op
+// when the engine is unbounded.
+func (e *Engine) acquireWorker(ctx context.Context) error {
+	if e.sem == nil {
+		return nil
+	}
+	select {
+	case e.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releaseWorker returns a slot to the concurrency semaphore. It is a no-op
+// when the engine is unbounded.
+func (e *Engine) releaseWorker() {
+	if e.sem != nil {
+		<-e.sem
+	}
 }
 
 // Tick makes one forward pass over the run's DAG. It returns changed=true when
@@ -102,7 +148,15 @@ func (e *Engine) tickRun(ctx context.Context, run *core.Run) bool {
 				Logf:     func(kind, msg string) { e.event(ctx, run, kind, t.ID, msg) },
 				Artifact: func(p string) { t.Artifacts = append(t.Artifacts, p); changed = true },
 			}
-			if execErr := adapter.Execute(ctx, t, stream); execErr != nil {
+			if err := e.acquireWorker(ctx); err != nil {
+			t.State = core.TaskFailed
+			e.event(ctx, run, "task_fail", t.ID, "worker slot: "+err.Error())
+			changed = true
+			continue
+		}
+		execErr := adapter.Execute(ctx, t, stream)
+		e.releaseWorker()
+		if execErr != nil {
 				t.State = core.TaskFailed
 				e.event(ctx, run, "task_fail", t.ID, execErr.Error())
 				changed = true

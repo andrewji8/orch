@@ -10,21 +10,53 @@ import (
 	"orch/internal/core"
 )
 
-// memoryStore is a process-local reference implementation of Store.
-type memoryStore struct {
-	mu        sync.RWMutex
-	runs      map[string]*core.Run
-	events    map[string][]*core.Event       // runID -> tail
-	approvals map[string]map[string]struct{} // runID -> taskID
-	seq       int64
+// MemoryOption configures an in-memory store.
+type MemoryOption func(*memoryStore)
+
+// WithMaxEventsPerRun caps the number of events retained per run. Older
+// events are dropped first. Zero or negative means no cap.
+func WithMaxEventsPerRun(n int) MemoryOption {
+	return func(s *memoryStore) { s.maxEventsPerRun = n }
 }
 
-func NewMemory() Store {
-	return &memoryStore{
-		runs:      map[string]*core.Run{},
-		events:    map[string][]*core.Event{},
-		approvals: map[string]map[string]struct{}{},
+// WithMaxRuns caps the total number of runs retained. When the cap is
+// exceeded the oldest completed or failed runs are evicted first. Zero or
+// negative means no cap.
+func WithMaxRuns(n int) MemoryOption {
+	return func(s *memoryStore) { s.maxRuns = n }
+}
+
+// Default caps for the in-memory store. These keep a long-running orch
+// process from unbounded memory growth while still preserving plenty of
+// history for debugging.
+const (
+	defaultMaxEventsPerRun = 500
+	defaultMaxRuns         = 100
+)
+
+// memoryStore is a process-local reference implementation of Store.
+type memoryStore struct {
+	mu             sync.RWMutex
+	runs           map[string]*core.Run
+	events         map[string][]*core.Event       // runID -> tail
+	approvals      map[string]map[string]struct{} // runID -> taskID
+	seq            int64
+	maxEventsPerRun int
+	maxRuns         int
+}
+
+func NewMemory(opts ...MemoryOption) Store {
+	s := &memoryStore{
+		runs:            map[string]*core.Run{},
+		events:          map[string][]*core.Event{},
+		approvals:       map[string]map[string]struct{}{},
+		maxEventsPerRun: defaultMaxEventsPerRun,
+		maxRuns:         defaultMaxRuns,
 	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 // copyRun returns a full deep copy: the task slice and every per-task slice
@@ -87,6 +119,60 @@ func (s *memoryStore) SaveRun(ctx context.Context, run *core.Run) error {
 	// Store our own copy; a later SaveRun on the caller's value must not
 	// alias what we hold.
 	s.runs[run.ID] = copyRun(run)
+	// Enforce the run cap: evict the oldest completed/failed runs first so
+	// active runs are never displaced by a SaveRun.
+	if s.maxRuns > 0 && len(s.runs) > s.maxRuns {
+		s.pruneRunsLocked()
+	}
+	return nil
+}
+
+// pruneRunsLocked evicts the oldest completed/failed runs until the store is
+// within its maxRuns cap. Callers must hold s.mu (write lock).
+func (s *memoryStore) pruneRunsLocked() {
+	type runEntry struct {
+		id      string
+		created string
+		state   core.RunState
+	}
+	var candidates []runEntry
+	for id, run := range s.runs {
+		if run.State == core.RunDone || run.State == core.RunFailed {
+			candidates = append(candidates, runEntry{id: id, created: run.CreatedAt, state: run.State})
+		}
+	}
+	// Oldest created_at first; ties broken by id for determinism.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].created == candidates[j].created {
+			return candidates[i].id < candidates[j].id
+		}
+		return candidates[i].created < candidates[j].created
+	})
+	for len(s.runs) > s.maxRuns && len(candidates) > 0 {
+		oldest := candidates[0]
+		candidates = candidates[1:]
+		delete(s.runs, oldest.id)
+		delete(s.events, oldest.id)
+		delete(s.approvals, oldest.id)
+	}
+}
+
+// Prune evicts completed and failed runs beyond the maxRuns cap and truncates
+// per-run event tails beyond maxEventsPerRun. It is safe to call concurrently.
+func (s *memoryStore) Prune() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.maxRuns > 0 && len(s.runs) > s.maxRuns {
+		s.pruneRunsLocked()
+	}
+	if s.maxEventsPerRun > 0 {
+		for runID, evts := range s.events {
+			if len(evts) > s.maxEventsPerRun {
+				kept := evts[len(evts)-s.maxEventsPerRun:]
+				s.events[runID] = kept
+			}
+		}
+	}
 	return nil
 }
 
@@ -120,7 +206,11 @@ func (s *memoryStore) AppendEvent(ctx context.Context, e *core.Event) (int64, er
 	if e.TS == "" {
 		e.TS = time.Now().Format(time.RFC3339)
 	}
-	s.events[e.RunID] = append(s.events[e.RunID], e)
+	evts := append(s.events[e.RunID], e)
+	if s.maxEventsPerRun > 0 && len(evts) > s.maxEventsPerRun {
+		evts = evts[len(evts)-s.maxEventsPerRun:]
+	}
+	s.events[e.RunID] = evts
 	return e.Seq, nil
 }
 

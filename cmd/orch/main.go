@@ -245,15 +245,18 @@ func executeRun(yamlPath string, store state.Store) int {
 	return tickToFixedPoint(ctx, newEngine(store), store, spec.ID)
 }
 
+// maxConcurrentWorkers bounds how many agent worker processes may run at
+// once. Each worker is a heavyweight external process (OpenCode.exe, npx dsh,
+// …), so spawning them all at once can exhaust local memory. A value of 2–3
+// keeps the machine responsive while still allowing independent tasks to
+// progress.
+const maxConcurrentWorkers = 2
+
 // newEngine builds the production engine: command gates plus the registered
 // worker adapters. Every entry point that drives the DAG uses it, so the
 // adapter set stays in one place.
 func newEngine(store state.Store) *engine.Engine {
-	return &engine.Engine{
-		Store:    store,
-		Gates:    gate.NewCmd(),
-		Registry: engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}),
-	}
+	return engine.NewEngine(store, gate.NewCmd(), engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}), maxConcurrentWorkers)
 }
 
 // tickToFixedPoint runs Tick until a full pass changes nothing (or the tick
