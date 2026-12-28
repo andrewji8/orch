@@ -1,5 +1,7 @@
 # orch
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 `orch` is a small, single-binary task orchestrator that drives a DAG of
 agent-backed tasks to a fixed point, with acceptance gates and a built-in
 progress dashboard. It is the "supervisor" half of a human-in-the-loop
