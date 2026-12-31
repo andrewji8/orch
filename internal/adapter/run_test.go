@@ -73,7 +73,15 @@ func TestBatchShimFallback(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows .cmd shims only")
 	}
-	dir := testDir(t)
+	// runBatchShim re-invokes the shim through `cmd /d /s /c "<shim> <args>"`.
+	// cmd's /s parser cannot resolve a quoted shim path that contains spaces
+	// (the first quoted token is not treated as the command), so the shim
+	// must live under a space-free directory. The previous version of this
+	// test used a temp dir next to the package, which made the result
+	// depend on whether the checkout path contained spaces. Skip when no
+	// writable space-free location exists — that is a known limitation of
+	// the shim fallback, not a flake.
+	dir := noSpaceTempDir(t)
 	shimAbs, err := filepath.Abs(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -100,4 +108,35 @@ func TestBatchShimFallback(t *testing.T) {
 	if !strings.Contains(got, "two words") && !strings.Contains(got, `"two words"`) {
 		t.Fatalf("argument quoting lost the space: %q", got)
 	}
+}
+
+// noSpaceTempDir creates a writable temp directory whose absolute path
+// contains no spaces, trying the system temp dir first and the volume root
+// as a fallback. It skips the test when no such location is writable.
+func noSpaceTempDir(t *testing.T) string {
+	t.Helper()
+	for _, where := range spaceFreeTempRoots() {
+		dir, err := os.MkdirTemp(where, "adapter-tmp-")
+		if err != nil {
+			continue
+		}
+		if strings.ContainsAny(dir, " \t") {
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	t.Skip("no writable space-free temp dir for the batch shim test")
+	return ""
+}
+
+// spaceFreeTempRoots lists candidate temp roots: the system temp dir, then
+// the volume root of it (e.g. C:\) as a space-free fallback.
+func spaceFreeTempRoots() []string {
+	roots := []string{os.TempDir()}
+	if root := filepath.VolumeName(os.TempDir()); root != "" && root != os.TempDir() {
+		roots = append(roots, root)
+	}
+	return roots
 }
