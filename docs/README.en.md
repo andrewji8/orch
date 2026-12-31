@@ -11,6 +11,26 @@ A single-binary task orchestrator: drives a DAG of agent-backed tasks to a fixed
 
 Design goal: the orchestrator is the supervisor. When the process goes away, its workers go with it, so a resumed run re-dispatches anything that was mid-flight rather than showing a task "running" forever.
 
+## Features & Badges
+
+<div align="center">
+
+[![go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![sqlite](https://img.shields.io/badge/SQLite-Built--in-6DAFE6?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![cgo](https://img.shields.io/badge/CGO-free-Pure%20Go-F05339)](https://golang.org/)
+[![binary](https://img.shields.io/badge/Deliverable-Single%20Binary-FF6B13)](https://pkg.go.dev/cmd/go)
+[![platform](https://img.shields.io/badge/Platform-Windows/macOS/Linux-24292E)]()
+[![license](https://img.shields.io/badge/License-MITNC--1.1-red)](../LICENSE)
+
+</div>
+
+- 🧩 **DAG orchestration** — a small YAML defines task deps (`needs`, budget, gates), driven to a fixed point
+- 🔌 **Pluggable adapters** — `dsh` / `opencode` / `fake`; the engine never names an agent
+- ✅ **Acceptance gates** — shell command (exit 0) / `expect` keys / `human` gates
+- 🙋 **Human-in-the-loop** — per-gate approval from CLI or dashboard; `orch resume` converges without re-reading YAML
+- 🗄 **Durable state** — embedded SQLite (default) or in-memory; cross-process drive lease, self-healing crash recovery
+- 📊 **Built-in dashboard** — `orch serve`: states, event stream, approve buttons
+
 ### Features
 
 - **DAG runs** defined in a small YAML file (tasks, `needs`, working dirs, agent, budget, gates).

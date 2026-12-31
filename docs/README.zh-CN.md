@@ -11,6 +11,26 @@
 
 设计目标：编排器即监督者——进程退出时它的 worker 也随之退出，所以恢复运行时重新派发中途的任务，而不是让任务永远停在 "running"。
 
+## 特性与徽章
+
+<div align="center">
+
+[![go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![sqlite](https://img.shields.io/badge/SQLite-Built--in-6DAFE6?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![cgo](https://img.shields.io/badge/CGO-free-Pure%20Go-F05339)](https://golang.org/)
+[![binary](https://img.shields.io/badge/Deliverable-Single%20Binary-FF6B13)](https://pkg.go.dev/cmd/go)
+[![platform](https://img.shields.io/badge/Platform-Windows/macOS/Linux-24292E)]()
+[![license](https://img.shields.io/badge/License-MITNC--1.1-red)](../LICENSE)
+
+</div>
+
+- 🧩 **DAG 编排** — 小 YAML 定义任务依赖（`needs`、预算、门禁），驱动到收敛
+- 🔌 **可插拔适配器** — `dsh` / `opencode` / `fake`，引擎从不点名某个 agent
+- ✅ **验收门禁** — shell 命令（exit 0）/ `expect` 键值 / `human` 门禁
+- 🙋 **人在环** — CLI 或看板按门禁审批，`orch resume` 不重读 YAML 即收敛
+- 🗄 **持久状态** — 内嵌 SQLite（默认）或内存；跨进程驱动租约，崩溃自愈
+- 📊 **内置看板** — `orch serve`：状态、事件流、人工批准按钮
+
 ### 特性
 
 - **DAG 运行**：由一份小 YAML 文件定义（任务、`needs`、工作目录、agent、预算、门禁）。

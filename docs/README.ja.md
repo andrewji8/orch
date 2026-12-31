@@ -11,6 +11,26 @@
 
 設計目標：オーケストレーターは監督者であること。プロセスが終了すればそのワーカーも同時に終了するため、再開された実行は中断していたものを再割り当てし、タスクが永遠に "running" になり続けることはありません。
 
+## 特徴とバッジ
+
+<div align="center">
+
+[![go](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![sqlite](https://img.shields.io/badge/SQLite-Built--in-6DAFE6?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![cgo](https://img.shields.io/badge/CGO-free-Pure%20Go-F05339)](https://golang.org/)
+[![binary](https://img.shields.io/badge/Deliverable-Single%20Binary-FF6B13)](https://pkg.go.dev/cmd/go)
+[![platform](https://img.shields.io/badge/Platform-Windows/macOS/Linux-24292E)]()
+[![license](https://img.shields.io/badge/License-MITNC--1.1-red)](../LICENSE)
+
+</div>
+
+- 🧩 **DAG 駆動** — 小さな YAML でタスク依存（`needs`・予算・ゲート）を定義し、定着点まで駆動
+- 🔌 **プラグイン可能アダプタ** — `dsh` / `opencode` / `fake`。エンジンはエージェント名を指定しない
+- ✅ **受入ゲート** — shell コマンド（exit 0）/ `expect` キー / `human` ゲート
+- 🙋 **ヒューマン・イン・ザ・ループ** — CLI またはダッシュボードでゲートごとに承認。`orch resume` は YAML を再読込せず収束
+- 🗄 **永続化状態** — 組み込み SQLite（デフォルト）またはインメモリ。プロセス間 drive lease、クラッシュ時自己修復
+- 📊 **組み込みダッシュボード** — `orch serve`：状態・イベントストリーム・承認ボタン
+
 ### 特徴
 
 - **DAG 実行**：小さな YAML ファイルで定義（タスク、`needs`、作業ディレクトリ、エージェント、予算、ゲート）。
