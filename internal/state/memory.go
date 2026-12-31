@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -34,15 +35,28 @@ const (
 	defaultMaxRuns         = 100
 )
 
+// lease is one in-memory drive lease: owner holds the run until expires.
+type lease struct {
+	owner   string
+	expires time.Time
+}
+
 // memoryStore is a process-local reference implementation of Store.
 type memoryStore struct {
-	mu             sync.RWMutex
-	runs           map[string]*core.Run
-	events         map[string][]*core.Event       // runID -> tail
-	approvals      map[string]map[string]struct{} // runID -> taskID
-	seq            int64
+	mu              sync.RWMutex
+	runs            map[string]*core.Run
+	events          map[string][]*core.Event       // runID -> tail
+	approvals       map[string]map[string]struct{} // runID -> "taskID#gateIndex"
+	leases          map[string]lease               // runID -> drive lease
+	seq             int64
 	maxEventsPerRun int
 	maxRuns         int
+}
+
+// approvalKey identifies one human gate: a task may hold several, so the gate
+// index is part of the key.
+func approvalKey(taskID string, gateIndex int) string {
+	return taskID + "#" + strconv.Itoa(gateIndex)
 }
 
 func NewMemory(opts ...MemoryOption) Store {
@@ -50,6 +64,7 @@ func NewMemory(opts ...MemoryOption) Store {
 		runs:            map[string]*core.Run{},
 		events:          map[string][]*core.Event{},
 		approvals:       map[string]map[string]struct{}{},
+		leases:          map[string]lease{},
 		maxEventsPerRun: defaultMaxEventsPerRun,
 		maxRuns:         defaultMaxRuns,
 	}
@@ -154,6 +169,7 @@ func (s *memoryStore) pruneRunsLocked() {
 		delete(s.runs, oldest.id)
 		delete(s.events, oldest.id)
 		delete(s.approvals, oldest.id)
+		delete(s.leases, oldest.id)
 	}
 }
 
@@ -227,31 +243,76 @@ func (s *memoryStore) EventsSince(ctx context.Context, runID string, after int64
 	return out, nil
 }
 
-// MarkApproved records the release of a task's human gate. Idempotent: the
-// second call for the same pair leaves the state unchanged.
-func (s *memoryStore) MarkApproved(ctx context.Context, runID, taskID string) error {
-	if runID == "" || taskID == "" {
-		return fmt.Errorf("state: run id and task id are required")
+// MarkApproved records the release of the human gate at gateIndex on a task.
+// Idempotent: the second call for the same gate leaves the state unchanged.
+func (s *memoryStore) MarkApproved(ctx context.Context, runID, taskID string, gateIndex int) error {
+	if err := validateApproval(runID, taskID, gateIndex); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.approvals[runID] == nil {
 		s.approvals[runID] = map[string]struct{}{}
 	}
-	s.approvals[runID][taskID] = struct{}{}
+	s.approvals[runID][approvalKey(taskID, gateIndex)] = struct{}{}
 	return nil
 }
 
-// IsApproved reports whether a task's human gate has been released. A missing
-// row is not an error; it means the gate is still pending.
-func (s *memoryStore) IsApproved(ctx context.Context, runID, taskID string) (bool, error) {
-	if runID == "" || taskID == "" {
-		return false, fmt.Errorf("state: run id and task id are required")
+// IsApproved reports whether the human gate at gateIndex has been released.
+// A missing row is not an error; it means the gate is still pending.
+func (s *memoryStore) IsApproved(ctx context.Context, runID, taskID string, gateIndex int) (bool, error) {
+	if err := validateApproval(runID, taskID, gateIndex); err != nil {
+		return false, err
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.approvals[runID][taskID]
+	_, ok := s.approvals[runID][approvalKey(taskID, gateIndex)]
 	return ok, nil
+}
+
+// AcquireLease takes the run's drive lease when it is free or already held by
+// owner; a live lease held by anyone else is refused.
+func (s *memoryStore) AcquireLease(ctx context.Context, runID, owner string, ttl time.Duration) (bool, error) {
+	if err := validateLease(runID, owner, ttl); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if cur, ok := s.leases[runID]; ok && cur.owner != owner && cur.expires.After(now) {
+		return false, nil
+	}
+	s.leases[runID] = lease{owner: owner, expires: now.Add(ttl)}
+	return true, nil
+}
+
+// RenewLease extends a live lease held by owner.
+func (s *memoryStore) RenewLease(ctx context.Context, runID, owner string, ttl time.Duration) (bool, error) {
+	if err := validateLease(runID, owner, ttl); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	cur, ok := s.leases[runID]
+	if !ok || cur.owner != owner || !cur.expires.After(now) {
+		return false, nil
+	}
+	s.leases[runID] = lease{owner: owner, expires: now.Add(ttl)}
+	return true, nil
+}
+
+// ReleaseLease drops the lease when owner still holds it.
+func (s *memoryStore) ReleaseLease(ctx context.Context, runID, owner string) error {
+	if runID == "" || owner == "" {
+		return fmt.Errorf("state: run id and lease owner are required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.leases[runID]; ok && cur.owner == owner {
+		delete(s.leases, runID)
+	}
+	return nil
 }
 
 // Close is a no-op for the in-memory store; the handle has nothing to release.

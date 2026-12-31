@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,6 +18,11 @@ import (
 // to `cmd /d /s /c`, the runner stripped the surrounding quotes and findstr
 // received `orch smoke ok` split across argv, matching nothing.
 func TestGateNestedQuotesSurviveCmd(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		// findstr and the cmd.exe quote handling under test only exist on
+		// Windows; the unix runner is a plain `sh -c` with no such peel.
+		t.Skip("cmd.exe/findstr quote regression is Windows-only")
+	}
 	dir := t.TempDir()
 	file := filepath.Join(dir, "hello.txt")
 	if err := os.WriteFile(file, []byte("orch smoke ok\n"), 0o644); err != nil {

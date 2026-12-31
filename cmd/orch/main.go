@@ -18,6 +18,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,6 +28,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -259,17 +262,31 @@ func newEngine(store state.Store) *engine.Engine {
 	return engine.NewEngine(store, gate.NewCmd(), engine.NewRegistry(&adapter.Fake{}, &adapter.DshAdapter{}, &adapter.OpencodeAdapter{}), maxConcurrentWorkers)
 }
 
-// tickToFixedPoint runs Tick until a full pass changes nothing (or the tick
-// budget is exhausted), then prints the converged snapshot and the event tail.
-func tickToFixedPoint(ctx context.Context, eng *engine.Engine, store state.Store, runID string) int {
+// driveToFixedPoint runs Tick until a full pass changes nothing (or the tick
+// budget is exhausted). It does not print anything, so the CLI and the
+// dashboard's background driver share it. A run whose drive lease is held
+// elsewhere surfaces engine.ErrRunBusy unchanged.
+func driveToFixedPoint(ctx context.Context, eng *engine.Engine, runID string) error {
 	for i := 0; i < maxTicks; i++ {
 		changed, err := eng.Tick(ctx, runID)
 		if err != nil {
-			return failf("engine tick: %v", err)
+			return err
 		}
 		if !changed {
-			break
+			return nil
 		}
+	}
+	return nil
+}
+
+// tickToFixedPoint drives the run, then prints the converged snapshot and the
+// event tail.
+func tickToFixedPoint(ctx context.Context, eng *engine.Engine, store state.Store, runID string) int {
+	if err := driveToFixedPoint(ctx, eng, runID); err != nil {
+		if errors.Is(err, engine.ErrRunBusy) {
+			return failf("%v; wait for that drive to finish, then retry `orch resume %s`", err, runID)
+		}
+		return failf("engine tick: %v", err)
 	}
 	snap, err := store.LoadRun(ctx, runID)
 	if err != nil {
@@ -355,18 +372,21 @@ func cliServe(args []string) int {
 	if code != 0 {
 		return code
 	}
+	// base is the server's lifetime context: background drives spawned by
+	// approvals run on it, not on the HTTP request that asked for them.
+	base, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	eng := newEngine(store)
+	driver := newRunDriver(base, store, eng)
 	srv := &webui.Server{
 		Store: store,
-		Approve: func(ctx context.Context, runID, taskID string) (string, error) {
-			return approveRunTask(ctx, store, eng, runID, taskID)
+		Approve: func(ctx context.Context, runID, taskID string, gateIndex int) (string, error) {
+			return driver.approve(ctx, runID, taskID, gateIndex)
 		},
 	}
 	httpServer := &http.Server{Addr: addr, Handler: srv.Handler()}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	go func() {
-		<-ctx.Done()
+		<-base.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
@@ -375,41 +395,149 @@ func cliServe(args []string) int {
 	fmt.Printf("state backend: %s %s\n", sel.backend, sel.path)
 	fmt.Printf("press Ctrl+C to stop\n")
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = store.Close()
 		return failf("serve: %v", err)
 	}
+	// Shutdown: base is already cancelled, so in-flight workers are being
+	// killed; give the drive goroutines a moment to unwind before the store
+	// closes. A snapshot left mid-flight is recovered by the next orch
+	// process (stale `running` tasks are re-queued or parked for recovery).
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	driver.wait(waitCtx)
 	_ = store.Close()
 	return 0
 }
 
-// approveRunTask releases a parked human gate and converges the run: record
-// the approval, then tick the engine to a fixed point. It returns the run's
-// resulting state. An unknown run surfaces state.ErrRunNotFound (the 404
-// path); an unknown task is a plain error.
-func approveRunTask(ctx context.Context, store state.Store, eng *engine.Engine, runID, taskID string) (string, error) {
-	run, err := store.LoadRun(ctx, runID)
+// busyRetries / busyRetryDelay bound how long the dashboard's background
+// driver waits when a CLI command holds the run's drive lease. The CLI is
+// driving the same DAG to convergence, so the dashboard only needs to wait
+// out the overlap and then look again.
+const (
+	busyRetries    = 5
+	busyRetryDelay = 2 * time.Second
+)
+
+// runDriver turns a dashboard approval into background work. Driving a run
+// can spawn heavyweight agent workers for minutes, so it must not happen
+// inside the HTTP request that recorded the approval: the handler answers 202
+// and the driver ticks on the server-scoped context. A browser tab closing
+// mid-request can no longer cancel a worker.
+//
+// Drives are coalesced per run: at most one goroutine drives a run at a time,
+// and approvals arriving while it drives schedule exactly one more pass.
+type runDriver struct {
+	store state.Store
+	eng   *engine.Engine
+	base  context.Context // server lifetime; cancelled on shutdown
+
+	mu      sync.Mutex
+	active  map[string]bool
+	pending map[string]bool
+	wg      sync.WaitGroup
+}
+
+func newRunDriver(base context.Context, store state.Store, eng *engine.Engine) *runDriver {
+	return &runDriver{
+		store:   store,
+		eng:     eng,
+		base:    base,
+		active:  map[string]bool{},
+		pending: map[string]bool{},
+	}
+}
+
+// approve records the human-gate release and queues a background drive. It
+// returns the run's state at acceptance time. Validation happens inline so
+// the HTTP caller gets a real 404/400 for a bad run, task or gate index
+// instead of a job that silently goes nowhere. ctx is only used for that
+// fast validation; the drive itself runs on d.base.
+func (d *runDriver) approve(ctx context.Context, runID, taskID string, gateIndex int) (string, error) {
+	run, err := d.store.LoadRun(ctx, runID)
 	if err != nil {
 		return "", err
 	}
-	if _, ok := run.Task(taskID); !ok {
-		return "", fmt.Errorf("task %q not found in run %q", taskID, runID)
+	task, ok := run.Task(taskID)
+	if !ok {
+		return "", fmt.Errorf("task %q not found in run %q: %w", taskID, runID, webui.ErrTaskNotFound)
 	}
-	if err := store.MarkApproved(ctx, runID, taskID); err != nil {
+	if gateIndex < 0 || gateIndex >= len(task.Gates) || !task.Gates[gateIndex].Human {
+		return "", fmt.Errorf("task %q gate %d: %w", taskID, gateIndex, webui.ErrGateNotHuman)
+	}
+	if err := d.store.MarkApproved(ctx, runID, taskID, gateIndex); err != nil {
 		return "", fmt.Errorf("record approval: %w", err)
 	}
-	for i := 0; i < maxTicks; i++ {
-		changed, err := eng.Tick(ctx, runID)
-		if err != nil {
-			return "", err
+	d.schedule(runID)
+	return string(run.State), nil
+}
+
+// schedule starts a drive goroutine for runID unless one is already active,
+// in which case it asks that goroutine for one more pass.
+func (d *runDriver) schedule(runID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.active[runID] {
+		d.pending[runID] = true
+		return
+	}
+	d.active[runID] = true
+	d.wg.Add(1)
+	go d.drive(runID)
+}
+
+func (d *runDriver) drive(runID string) {
+	defer d.wg.Done()
+	for {
+		d.driveOnce(runID)
+		d.mu.Lock()
+		if d.pending[runID] && d.base.Err() == nil {
+			delete(d.pending, runID)
+			d.mu.Unlock()
+			continue
 		}
-		if !changed {
+		delete(d.active, runID)
+		delete(d.pending, runID)
+		d.mu.Unlock()
+		return
+	}
+}
+
+// driveOnce ticks the run to a fixed point. A busy lease means another orch
+// process is driving the same DAG; wait for it briefly and look again.
+// Failures are recorded as a drive_error event so a background drive that
+// went nowhere is visible on the dashboard instead of vanishing.
+func (d *runDriver) driveOnce(runID string) {
+	var err error
+	for attempt := 0; attempt < busyRetries; attempt++ {
+		err = driveToFixedPoint(d.base, d.eng, runID)
+		if !errors.Is(err, engine.ErrRunBusy) {
 			break
 		}
+		select {
+		case <-d.base.Done():
+			return
+		case <-time.After(busyRetryDelay):
+		}
 	}
-	snap, err := store.LoadRun(ctx, runID)
-	if err != nil {
-		return "", err
+	if err == nil || d.base.Err() != nil {
+		return // a cancelled drive is shutdown, not a failure to report
 	}
-	return string(snap.State), nil
+	_, _ = d.store.AppendEvent(d.base, &core.Event{
+		RunID: runID, Kind: "drive_error", Message: err.Error(),
+	})
+}
+
+// wait blocks until in-flight drives finish or ctx ends; used on shutdown.
+func (d *runDriver) wait(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 // cliTask implements `orch task`: direct human intervention on a stored task.
@@ -455,6 +583,9 @@ func cliTask(args []string) int {
 	}
 	task, err := setTaskState(context.Background(), store, positionals[0], positionals[1], next, artifacts)
 	if err != nil {
+		if errors.Is(err, engine.ErrRunBusy) {
+			return failf("%v; wait for the current drive to finish, then retry", err)
+		}
 		return failf("%v", err)
 	}
 	fmt.Printf("task %s (run %s): %s", task.ID, positionals[0], task.State)
@@ -478,11 +609,47 @@ func transitionState(value string) (core.TaskState, bool) {
 	}
 }
 
+// cliLeaseTTL bounds how long a one-shot CLI write lease lives. `orch task`
+// holds it for milliseconds (one load, one save), so a short TTL is plenty;
+// if the process dies the lease expires on its own.
+const cliLeaseTTL = 10 * time.Second
+
+// holdRunLease takes the run's drive lease for a quick direct write (`orch
+// task ...`) and returns its release func. When another orch process is
+// driving the run right now, it fails fast with engine.ErrRunBusy instead of
+// loading a stale snapshot and overwriting that process's progress.
+func holdRunLease(ctx context.Context, store state.Store, runID string) (func(), error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, fmt.Errorf("lease owner: %w", err)
+	}
+	owner := fmt.Sprintf("cli-%d-%s", os.Getpid(), hex.EncodeToString(b[:]))
+	ok, err := store.AcquireLease(ctx, runID, owner, cliLeaseTTL)
+	if err != nil {
+		return nil, fmt.Errorf("acquire run lease: %w", err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("run %q: %w", runID, engine.ErrRunBusy)
+	}
+	return func() { _ = store.ReleaseLease(context.Background(), runID, owner) }, nil
+}
+
 // setTaskState loads the run, applies one task transition, and persists it.
-// A done transition also records the human-gate approval so the engine can
-// close the loop on the next Tick.
+// A done transition also records the human-gate approval for every human gate
+// on the task (explicit "task done" accepts the whole task), so the engine
+// can close the loop on the next Tick.
+//
+// The write holds the run's drive lease: the load-modify-save cycle must not
+// interleave with an engine Tick in another process, or one side's snapshot
+// would overwrite the other's.
 func setTaskState(ctx context.Context, store state.Store, runID, taskID string, next core.TaskState, artifacts []string) (core.Task, error) {
 	var task core.Task
+	release, err := holdRunLease(ctx, store, runID)
+	if err != nil {
+		return task, err
+	}
+	defer release()
+
 	run, err := store.LoadRun(ctx, runID)
 	if err != nil {
 		return task, err
@@ -499,8 +666,13 @@ func setTaskState(ctx context.Context, store state.Store, runID, taskID string, 
 			}
 			task.Artifacts = append(task.Artifacts, artifact)
 		}
-		if err := store.MarkApproved(ctx, runID, taskID); err != nil {
-			return task, fmt.Errorf("record approval: %w", err)
+		for i, g := range task.Gates {
+			if !g.Human {
+				continue
+			}
+			if err := store.MarkApproved(ctx, runID, taskID, i); err != nil {
+				return task, fmt.Errorf("record approval for gate %d: %w", i, err)
+			}
 		}
 	}
 	task.State = next

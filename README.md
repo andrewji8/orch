@@ -22,15 +22,27 @@ was mid-flight rather than showing a task "running" forever.
   registry so the engine never names an agent.
 - **Acceptance gates** that run a shell command (exit 0 = pass) and optionally
   check `expect` key/value pairs; a `human` gate parks the task for a person.
-- **Human-in-the-loop loop**: `orch task <run> <task> done` (or the dashboard
+- **Human-in-the-loop loop**: `orch task <run> <task> done` (or a dashboard
   approve button) releases a parked gate; `orch resume` then drives the run to
-  convergence without re-reading the YAML.
+  convergence without re-reading the YAML. Approvals are recorded per human
+  gate, so a task with several human gates needs each one released.
 - **Durable state**: an embedded SQLite store (default) or an in-memory store.
-- **Concurrency guardrail**: a bounded worker slot so independent tasks
-  progress without exhausting local memory.
+- **One driver per run**: ticks are serialised per run — an in-process
+  mutex plus a store-backed drive lease with a heartbeat (SQLite table, so it
+  holds across processes). A second driver gets `ErrRunBusy` instead of
+  re-dispatching a `running` task, and never overwrites a live snapshot.
+  Tasks run one at a time within a run (the engine is sequential); a bounded
+  worker slot (`maxConcurrentWorkers`) guards re-entrant ticks over different
+  runs from exhausting local memory.
+- **Crash recovery**: a task persisted as `running` can only come from a dead
+  orchestrator. Plain tasks are re-queued and re-dispatched; tasks with a
+  human gate or a `branch` may have side effects already reviewed, so they
+  park as `blocked` until a person re-queues or completes them.
 - **Built-in dashboard** (`orch serve`): run/task/gate states, the event stream,
-  and a one-click human-gate approve button — all inside the single binary, no
-  third-party web dependencies.
+  and a per-gate human approve button. Approval is accepted (202) and the run
+  is driven in the background, so closing the tab never cancels a worker; the
+  approve endpoint only accepts same-origin JSON POSTs — all inside the single
+  binary, no third-party web dependencies.
 
 ## Layout
 
@@ -109,6 +121,25 @@ tasks:
 
 See `examples/` for fixtures including a real OpenCode worker and a two-agent
 (`dsh` + `opencode`) teardown.
+
+## Concurrency and crash recovery
+
+- **Only one process drives a run at a time.** `Tick` takes a per-run mutex and
+  a store-backed drive lease (`run_leases`, renewed every 10 s, 30 s TTL). A
+  second `orch resume` / `orch run` on the same run from another process
+  fails fast with "run is being driven elsewhere"; the dashboard's background
+  driver retries briefly instead. `orch task ...` takes the same lease for
+  its snapshot write and refuses while a drive is in flight.
+- **A crashed driver heals itself.** The lease expires after the TTL without a
+  heartbeat. On the next tick, a task left in `running` is re-queued — unless
+  it has a human gate or a `branch`, in which case it parks as `blocked`
+  (`task_needs_recovery` event) so a person decides with
+  `orch task <run> <task> queued|done`.
+- **Dashboard approvals are asynchronous.** `POST /api/runs/{id}/tasks/{task}/approve`
+  with body `{"gate": <index>}` records the approval and answers `202 Accepted`
+  with the run state at acceptance; the run is then driven on the server's
+  lifetime context. Cross-origin requests (403) and non-JSON bodies (415) are
+  rejected so a random website cannot approve gates on localhost.
 
 ## Notes / known limitations
 

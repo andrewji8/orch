@@ -8,7 +8,9 @@ package engine_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"orch/internal/core"
 	"orch/internal/engine"
@@ -229,7 +231,7 @@ func TestHumanGateClosedLoop(t *testing.T) {
 	}
 
 	// A person approves the gate; the engine must close the loop.
-	if err := store.MarkApproved(context.Background(), "human", "review"); err != nil {
+	if err := store.MarkApproved(context.Background(), "human", "review", 0); err != nil {
 		t.Fatalf("MarkApproved: %v", err)
 	}
 	runToFixedPoint(t, eng, "human")
@@ -423,5 +425,326 @@ func TestFailedRunRevivesWhenRequeued(t *testing.T) {
 	}
 	if run, _ := store.LoadRun(context.Background(), "revive"); run.State != core.RunDone {
 		t.Fatalf("run state = %q, want done (revived from failed)", run.State)
+	}
+}
+
+// gateAdapter blocks every Execute until release is closed, announces each
+// entry on started, and counts executions per task id. It is the test double
+// for "a worker is mid-flight right now".
+type gateAdapter struct {
+	started chan string
+	release chan struct{}
+
+	mu   sync.Mutex
+	runs map[string]int
+}
+
+func newGateAdapter() *gateAdapter {
+	return &gateAdapter{
+		started: make(chan string, 16),
+		release: make(chan struct{}),
+		runs:    map[string]int{},
+	}
+}
+
+func (a *gateAdapter) Name() string { return "fake" }
+
+func (a *gateAdapter) Execute(ctx context.Context, t *core.Task, out engine.Stream) error {
+	a.mu.Lock()
+	a.runs[t.ID]++
+	a.mu.Unlock()
+	a.started <- t.ID
+	<-a.release
+	return nil
+}
+
+func (a *gateAdapter) count(id string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.runs[id]
+}
+
+// TestBusyTickIsRefusedAndDoesNotOverwrite: while one driver is mid-worker
+// (the run snapshot says `running`), a second driver sharing the store must
+// get ErrRunBusy and touch nothing. Before the drive lease this second Tick
+// treated the `running` task as stale, re-queued it and re-dispatched the
+// worker; its final SaveRun also overwrote the first driver's progress.
+func TestBusyTickIsRefusedAndDoesNotOverwrite(t *testing.T) {
+	ctx := context.Background()
+	store := state.NewMemory()
+	ad := newGateAdapter()
+	gates := &fnGate{fn: autoPass}
+	first := &engine.Engine{Store: store, Gates: gates, Registry: engine.NewRegistry(ad)}
+	second := &engine.Engine{Store: store, Gates: gates, Registry: engine.NewRegistry(ad)}
+	mustRun(t, store, &core.Run{
+		ID: "busy",
+		Tasks: []core.Task{{ID: "t", Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{{Cmd: "probe"}}}},
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := first.Tick(ctx, "busy")
+		done <- err
+	}()
+	if id := <-ad.started; id != "t" {
+		t.Fatalf("first worker entered for task %q, want t", id)
+	}
+
+	// Mid-worker, the persisted snapshot shows the task as running.
+	snap, err := store.LoadRun(ctx, "busy")
+	if err != nil {
+		t.Fatalf("LoadRun mid-task: %v", err)
+	}
+	if snap.Tasks[0].State != core.TaskRunning {
+		t.Fatalf("mid-task state = %q, want running", snap.Tasks[0].State)
+	}
+
+	// A second driver must be refused, not re-dispatch the running task.
+	if _, err := second.Tick(ctx, "busy"); !errors.Is(err, engine.ErrRunBusy) {
+		t.Fatalf("second Tick error = %v, want ErrRunBusy", err)
+	}
+	if got := ad.count("t"); got != 1 {
+		t.Fatalf("worker dispatched %d times while the first was in flight, want 1", got)
+	}
+	// The refused Tick did not overwrite the live snapshot with its stale view.
+	after, err := store.LoadRun(ctx, "busy")
+	if err != nil {
+		t.Fatalf("LoadRun after refused tick: %v", err)
+	}
+	if after.Tasks[0].State != core.TaskRunning || after.State != snap.State {
+		t.Fatalf("refused tick changed the snapshot: task=%q run=%q, want %q/%q",
+			after.Tasks[0].State, after.State, core.TaskRunning, snap.State)
+	}
+
+	close(ad.release)
+	if err := <-done; err != nil {
+		t.Fatalf("first Tick: %v", err)
+	}
+
+	run, err := store.LoadRun(ctx, "busy")
+	if err != nil {
+		t.Fatalf("LoadRun: %v", err)
+	}
+	if run.Tasks[0].State != core.TaskDone || run.State != core.RunDone {
+		t.Fatalf("after drive: task=%q run=%q, want done/done", run.Tasks[0].State, run.State)
+	}
+	if got := ad.count("t"); got != 1 {
+		t.Fatalf("worker ran %d times, want exactly 1", got)
+	}
+}
+
+// TestConcurrentTicksInOneEngineDoNotDoubleDispatch: two goroutines calling
+// Tick on the same Engine are serialised by the per-run mutex. The second one
+// waits, then sees the finished run and changes nothing — the worker runs
+// exactly once and the second Tick does not report a change.
+func TestConcurrentTicksInOneEngineDoNotDoubleDispatch(t *testing.T) {
+	ctx := context.Background()
+	store := state.NewMemory()
+	ad := newGateAdapter()
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(ad),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "serial",
+		Tasks: []core.Task{{ID: "t", Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{{Cmd: "probe"}}}},
+	})
+
+	type tickResult struct {
+		changed bool
+		err     error
+	}
+	results := make(chan tickResult, 2)
+	go func() {
+		changed, err := eng.Tick(ctx, "serial")
+		results <- tickResult{changed, err}
+	}()
+	if id := <-ad.started; id != "t" {
+		t.Fatalf("worker entered for task %q, want t", id)
+	}
+	go func() {
+		changed, err := eng.Tick(ctx, "serial")
+		results <- tickResult{changed, err}
+	}()
+	// Give the second goroutine time to reach the per-run mutex; it must be
+	// parked there, not inside Execute.
+	time.Sleep(30 * time.Millisecond)
+	if got := ad.count("t"); got != 1 {
+		t.Fatalf("second Tick entered Execute while the first was in flight (%d runs)", got)
+	}
+	close(ad.release)
+
+	changedCount := 0
+	for i := 0; i < 2; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("tick %d: %v", i, res.err)
+		}
+		if res.changed {
+			changedCount++
+		}
+	}
+	if changedCount != 1 {
+		t.Fatalf("changed reported %d times across two ticks, want 1 (the waiting tick sees a converged run)", changedCount)
+	}
+	if got := ad.count("t"); got != 1 {
+		t.Fatalf("worker ran %d times, want exactly 1", got)
+	}
+	if run, _ := store.LoadRun(ctx, "serial"); run.State != core.RunDone {
+		t.Fatalf("run state = %q, want done", run.State)
+	}
+}
+
+// TestHumanGatesAreApprovedPerGate: a task with two human gates needs both
+// released. Approving gate 0 leaves the task parked on gate 1 (and never
+// re-runs the worker); approving gate 1 as well lets the run converge.
+func TestHumanGatesAreApprovedPerGate(t *testing.T) {
+	ctx := context.Background()
+	store := state.NewMemory()
+	ad := newRecordingAdapter("fake")
+	eng := &engine.Engine{
+		Store:    store,
+		Gates:    &fnGate{fn: autoPass},
+		Registry: engine.NewRegistry(ad),
+	}
+	mustRun(t, store, &core.Run{
+		ID: "two-gates",
+		Tasks: []core.Task{{
+			ID:    "review",
+			Agent: core.AgentSpec{Kind: "fake"},
+			Gates: []core.GateSpec{
+				{Cmd: "check image", Human: true, HumanTarget: "out.png"},
+				{Cmd: "check report", Human: true, HumanTarget: "REPORT.md"},
+			},
+		}},
+	})
+	runToFixedPoint(t, eng, "two-gates")
+	if got := loadTask(t, store, "two-gates", "review").State; got != core.TaskGatePending {
+		t.Fatalf("task state = %q, want gate_pending", got)
+	}
+
+	// Release gate 0 only: gate 1 still parks the task and the run.
+	if err := store.MarkApproved(ctx, "two-gates", "review", 0); err != nil {
+		t.Fatalf("MarkApproved gate 0: %v", err)
+	}
+	runToFixedPoint(t, eng, "two-gates")
+	if got := loadTask(t, store, "two-gates", "review").State; got != core.TaskGatePending {
+		t.Fatalf("after gate 0 only: task state = %q, want gate_pending (gate 1 still waits)", got)
+	}
+	if run, _ := store.LoadRun(ctx, "two-gates"); run.State != core.RunGated {
+		t.Fatalf("after gate 0 only: run state = %q, want gated", run.State)
+	}
+	if ad.runs["review"] != 1 {
+		t.Fatalf("worker ran %d times after gate 0 approval, want 1 (approval never re-runs the worker)", ad.runs["review"])
+	}
+
+	// Release gate 1 as well: the run converges.
+	if err := store.MarkApproved(ctx, "two-gates", "review", 1); err != nil {
+		t.Fatalf("MarkApproved gate 1: %v", err)
+	}
+	runToFixedPoint(t, eng, "two-gates")
+	if got := loadTask(t, store, "two-gates", "review").State; got != core.TaskDone {
+		t.Fatalf("after both approvals: task state = %q, want done", got)
+	}
+	if run, _ := store.LoadRun(ctx, "two-gates"); run.State != core.RunDone {
+		t.Fatalf("after both approvals: run state = %q, want done", run.State)
+	}
+	if ad.runs["review"] != 1 {
+		t.Fatalf("worker ran %d times, want 1", ad.runs["review"])
+	}
+}
+
+// TestStaleRunningWithSideEffectsParksForRecovery: a crashed worker behind a
+// task with a human gate (or a Branch) is not silently re-dispatched — that
+// could duplicate or overwrite side effects a person already reviewed. It is
+// parked as blocked for a human to confirm; once re-queued (with its human
+// gate released) the normal loop drives it to done.
+func TestStaleRunningWithSideEffectsParksForRecovery(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		task core.Task
+	}{
+		{
+			name: "human gate",
+			task: core.Task{ID: "rev", Agent: core.AgentSpec{Kind: "fake"}, State: core.TaskRunning,
+				Gates: []core.GateSpec{{Cmd: "eyeball", Human: true, HumanTarget: "out.png"}}},
+		},
+		{
+			name: "branch",
+			task: core.Task{ID: "rev", Agent: core.AgentSpec{Kind: "fake"}, State: core.TaskRunning,
+				Branch: "feat/rev", Gates: []core.GateSpec{{Cmd: "probe"}}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := state.NewMemory()
+			ad := newRecordingAdapter("fake")
+			eng := &engine.Engine{
+				Store:    store,
+				Gates:    &fnGate{fn: autoPass},
+				Registry: engine.NewRegistry(ad),
+			}
+			mustRun(t, store, &core.Run{
+				ID:    "stuck",
+				State: core.RunRunning,
+				Tasks: []core.Task{tc.task},
+			})
+
+			runToFixedPoint(t, eng, "stuck")
+			if got := loadTask(t, store, "stuck", "rev").State; got != core.TaskBlocked {
+				t.Fatalf("state after crash = %q, want blocked (needs a human decision)", got)
+			}
+			if run, _ := store.LoadRun(ctx, "stuck"); run.State != core.RunGated {
+				t.Fatalf("run state after crash = %q, want gated", run.State)
+			}
+			if ad.runs["rev"] != 0 {
+				t.Fatalf("worker re-dispatched %d times without confirmation, want 0", ad.runs["rev"])
+			}
+
+			// The crash event is on the tail, pointing the person at `orch task`.
+			events, err := store.EventsSince(ctx, "stuck", 0)
+			if err != nil {
+				t.Fatalf("EventsSince: %v", err)
+			}
+			found := false
+			for _, e := range events {
+				if e.Kind == "task_needs_recovery" && e.TaskID == "rev" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("no task_needs_recovery event recorded: %+v", events)
+			}
+
+			// A person confirms: re-queue the task (and release its human
+			// gate if it has one). The normal loop takes it from there.
+			run, err := store.LoadRun(ctx, "stuck")
+			if err != nil {
+				t.Fatalf("LoadRun: %v", err)
+			}
+			run.Tasks[0].State = core.TaskQueued
+			if err := store.SaveRun(ctx, run); err != nil {
+				t.Fatalf("SaveRun: %v", err)
+			}
+			for i, g := range run.Tasks[0].Gates {
+				if g.Human {
+					if err := store.MarkApproved(ctx, "stuck", "rev", i); err != nil {
+						t.Fatalf("MarkApproved: %v", err)
+					}
+				}
+			}
+			runToFixedPoint(t, eng, "stuck")
+
+			if got := loadTask(t, store, "stuck", "rev").State; got != core.TaskDone {
+				t.Fatalf("state after confirmed recovery = %q, want done", got)
+			}
+			if ad.runs["rev"] != 1 {
+				t.Fatalf("worker ran %d times after confirmation, want 1", ad.runs["rev"])
+			}
+		})
 	}
 }

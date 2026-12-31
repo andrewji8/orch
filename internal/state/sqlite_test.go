@@ -2,9 +2,11 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"orch/internal/core"
 )
@@ -259,41 +261,53 @@ func TestSQLiteApprovals(t *testing.T) {
 		t.Fatalf("SaveRun: %v", err)
 	}
 
-	approved, err := st.IsApproved(ctx, run.ID, "t-gate")
+	approved, err := st.IsApproved(ctx, run.ID, "t-gate", 0)
 	if err != nil || approved {
 		t.Fatalf("IsApproved before approval = (%v, %v), want (false, nil)", approved, err)
 	}
 
 	// A fake approval written straight into the table (the shape O2's
-	// task-done flow leaves behind) must be visible to IsApproved.
+	// task-done flow leaves behind) must be visible to IsApproved; the gate
+	// index column defaults to 0.
 	if _, err := cs.db.ExecContext(ctx,
 		`INSERT INTO approvals (run_id, task_id, created_at) VALUES (?, ?, ?)`,
 		run.ID, "t-manual", "2026-01-04T05:06:07+09:00"); err != nil {
 		t.Fatalf("insert approval row: %v", err)
 	}
-	approved, err = st.IsApproved(ctx, run.ID, "t-manual")
+	approved, err = st.IsApproved(ctx, run.ID, "t-manual", 0)
 	if err != nil || !approved {
 		t.Fatalf("IsApproved after direct insert = (%v, %v), want (true, nil)", approved, err)
 	}
 
 	// MarkApproved is idempotent: repeated calls keep a single release row.
-	if err := st.MarkApproved(ctx, run.ID, "t-gate"); err != nil {
+	if err := st.MarkApproved(ctx, run.ID, "t-gate", 0); err != nil {
 		t.Fatalf("MarkApproved: %v", err)
 	}
-	if err := st.MarkApproved(ctx, run.ID, "t-gate"); err != nil {
+	if err := st.MarkApproved(ctx, run.ID, "t-gate", 0); err != nil {
 		t.Fatalf("MarkApproved again: %v", err)
 	}
-	approved, err = st.IsApproved(ctx, run.ID, "t-gate")
+	approved, err = st.IsApproved(ctx, run.ID, "t-gate", 0)
 	if err != nil || !approved {
 		t.Fatalf("IsApproved after MarkApproved = (%v, %v), want (true, nil)", approved, err)
+	}
+	// Approvals are per gate: releasing gate 0 must not release gate 1 of the
+	// same task.
+	if approved, err := st.IsApproved(ctx, run.ID, "t-gate", 1); err != nil || approved {
+		t.Fatalf("IsApproved gate 1 before approval = (%v, %v), want (false, nil)", approved, err)
+	}
+	if err := st.MarkApproved(ctx, run.ID, "t-gate", 1); err != nil {
+		t.Fatalf("MarkApproved gate 1: %v", err)
+	}
+	if approved, err := st.IsApproved(ctx, run.ID, "t-gate", 1); err != nil || !approved {
+		t.Fatalf("IsApproved gate 1 after MarkApproved = (%v, %v), want (true, nil)", approved, err)
 	}
 	var count int
 	if err := cs.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM approvals WHERE run_id = ? AND task_id = ?`, run.ID, "t-gate").Scan(&count); err != nil {
 		t.Fatalf("count approvals: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("approval rows for task-gate = %d, want 1", count)
+	if count != 2 {
+		t.Fatalf("approval rows for task-gate = %d, want 2 (one per gate index)", count)
 	}
 
 	// Approvals are an audit trail, not part of the run snapshot: LoadRun must
@@ -305,8 +319,129 @@ func TestSQLiteApprovals(t *testing.T) {
 	if !reflect.DeepEqual(got, run) {
 		t.Fatalf("approvals altered the run snapshot:\n got: %#v\nwant: %#v", got, run)
 	}
-	approved, err = st.IsApproved(ctx, run.ID, "missing-task")
+	approved, err = st.IsApproved(ctx, run.ID, "missing-task", 0)
 	if err != nil || approved {
 		t.Fatalf("IsApproved unknown task = (%v, %v), want (false, nil)", approved, err)
+	}
+}
+
+// TestSQLiteMigratesLegacyApprovals: a database created before approvals were
+// keyed by gate index (primary key run_id+task_id) is rebuilt on open, keeps
+// its existing rows as gate-0 approvals, and can then store further gates.
+func TestSQLiteMigratesLegacyApprovals(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE approvals (
+			run_id TEXT NOT NULL,
+			task_id TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			PRIMARY KEY (run_id, task_id)
+		)`,
+		`INSERT INTO approvals (run_id, task_id, created_at) VALUES ('old-run', 'old-task', '2026-01-01T00:00:00Z')`,
+	} {
+		if _, err := raw.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed legacy db: %v", err)
+		}
+	}
+	raw.Close()
+
+	st, cs := openTestStore(t, path)
+	approved, err := st.IsApproved(ctx, "old-run", "old-task", 0)
+	if err != nil || !approved {
+		t.Fatalf("legacy approval after migration = (%v, %v), want (true, nil)", approved, err)
+	}
+	if approved, err := st.IsApproved(ctx, "old-run", "old-task", 1); err != nil || approved {
+		t.Fatalf("gate 1 must start unapproved = (%v, %v), want (false, nil)", approved, err)
+	}
+	if err := st.MarkApproved(ctx, "old-run", "old-task", 1); err != nil {
+		t.Fatalf("MarkApproved gate 1 on migrated table: %v", err)
+	}
+	if approved, err := st.IsApproved(ctx, "old-run", "old-task", 1); err != nil || !approved {
+		t.Fatalf("gate 1 after MarkApproved = (%v, %v), want (true, nil)", approved, err)
+	}
+	var count int
+	if err := cs.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals`).Scan(&count); err != nil {
+		t.Fatalf("count approvals: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("approval rows after migration + second gate = %d, want 2", count)
+	}
+}
+
+// TestSQLiteLease: one owner holds a run's lease at a time; a second owner is
+// refused while it is live and wins only after expiry or release. Two store
+// handles on the same file (two processes) share the lease through the db.
+func TestSQLiteLease(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "lease.db")
+	a, _ := openTestStore(t, path)
+	b, err := NewSQLiteAt(path)
+	if err != nil {
+		t.Fatalf("second handle: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+
+	ok, err := a.AcquireLease(ctx, "run-1", "proc-a", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("a acquire = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := b.AcquireLease(ctx, "run-1", "proc-b", time.Minute); err != nil || ok {
+		t.Fatalf("b acquire while a holds lease = (%v, %v), want (false, nil)", ok, err)
+	}
+	// Re-acquiring your own live lease is allowed (idempotent) and extends it.
+	if ok, err := a.AcquireLease(ctx, "run-1", "proc-a", time.Minute); err != nil || !ok {
+		t.Fatalf("a re-acquire = (%v, %v), want (true, nil)", ok, err)
+	}
+	// Another run is independent.
+	if ok, err := b.AcquireLease(ctx, "run-2", "proc-b", time.Minute); err != nil || !ok {
+		t.Fatalf("b acquire other run = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Renewal works only for the holder.
+	if ok, err := b.RenewLease(ctx, "run-1", "proc-b", time.Minute); err != nil || ok {
+		t.Fatalf("b renew a's lease = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := a.RenewLease(ctx, "run-1", "proc-a", time.Minute); err != nil || !ok {
+		t.Fatalf("a renew = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Release is holder-only; the non-holder's release is a no-op.
+	if err := b.ReleaseLease(ctx, "run-1", "proc-b"); err != nil {
+		t.Fatalf("b release: %v", err)
+	}
+	if ok, err := b.AcquireLease(ctx, "run-1", "proc-b", time.Minute); err != nil || ok {
+		t.Fatalf("b acquire after foreign release = (%v, %v), want (false, nil)", ok, err)
+	}
+	if err := a.ReleaseLease(ctx, "run-1", "proc-a"); err != nil {
+		t.Fatalf("a release: %v", err)
+	}
+	if ok, err := b.AcquireLease(ctx, "run-1", "proc-b", time.Minute); err != nil || !ok {
+		t.Fatalf("b acquire after release = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// An expired lease is up for grabs (crash recovery).
+	if ok, err := a.AcquireLease(ctx, "run-3", "proc-a", 30*time.Millisecond); err != nil || !ok {
+		t.Fatalf("a acquire short lease = (%v, %v), want (true, nil)", ok, err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if ok, err := a.RenewLease(ctx, "run-3", "proc-a", time.Minute); err != nil || ok {
+		t.Fatalf("a renew expired lease = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := b.AcquireLease(ctx, "run-3", "proc-b", time.Minute); err != nil || !ok {
+		t.Fatalf("b acquire expired lease = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Invalid requests are rejected, not stored.
+	if ok, err := a.AcquireLease(ctx, "run-4", "", time.Minute); err == nil || ok {
+		t.Fatalf("empty owner acquire = (%v, %v), want error", ok, err)
+	}
+	if ok, err := a.AcquireLease(ctx, "run-4", "proc-a", 0); err == nil || ok {
+		t.Fatalf("zero ttl acquire = (%v, %v), want error", ok, err)
 	}
 }

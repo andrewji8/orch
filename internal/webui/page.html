@@ -44,6 +44,7 @@ button.approve{background:var(--ok);color:#04260f;border:none;border-radius:6px;
   padding:3px 12px;font-weight:700;font-size:12px;cursor:pointer}
 button.approve:hover{filter:brightness(1.1)}
 button.approve:disabled{opacity:.6;cursor:default}
+.gate-ok{font-size:11px;color:var(--dim);margin-right:4px}
 #events{font:12px/1.6 Consolas,"Cascadia Code",monospace;color:var(--dim);
   max-height:320px;overflow:auto;background:var(--panel2);border-radius:6px;padding:10px}
 #events div{white-space:pre-wrap}
@@ -132,8 +133,13 @@ async function refreshDetail(){
     const needs = t.needs && t.needs.length ? " (需 " + t.needs.join(",") + ")" : "";
     const arts = t.artifacts && t.artifacts.length ? "<br><span style='color:var(--dim);font-size:11px'>artifacts: " + esc(t.artifacts.join(" ")) + "</span>" : "";
     let btn = "";
-    if(t.waiting_human){
-      btn = " <button class='approve' data-run='" + esc(r.id) + "' data-task='" + esc(t.id) + "'>通过审批</button>";
+    if(t.human_gates && t.human_gates.length){
+      btn = " " + t.human_gates.map(g => {
+        const label = "gate #" + g.index + (g.target ? " · " + g.target : "");
+        if(g.approved) return "<span class='gate-ok'>已通过 " + esc(label) + "</span>";
+        return "<button class='approve' data-run='" + esc(r.id) + "' data-task='" + esc(t.id) +
+          "' data-gate='" + g.index + "' title='" + esc(label) + "'>通过 #" + g.index + "</button>";
+      }).join(" ");
     }
     return "<tr><td><b>" + esc(t.id) + "</b>" + needs + arts + "</td>" +
       "<td>" + chip(t.state) + btn + "</td>" +
@@ -160,14 +166,17 @@ async function approve(btn){
   btn.disabled = true;
   btn.textContent = "审批中…";
   try{
+    // 审批是异步受理(202)：后端记录审批后在后台推进 run，不把 worker 绑在这个请求上。
     const r = await fetch("/api/runs/" + encodeURIComponent(btn.dataset.run) +
       "/tasks/" + encodeURIComponent(btn.dataset.task) + "/approve",
-      {method:"POST"});
+      {method:"POST", headers:{"Content-Type":"application/json"},
+       body: JSON.stringify({gate: Number(btn.dataset.gate)})});
     const body = await r.json().catch(()=>({}));
-    if(!r.ok){ alert("审批失败：HTTP " + r.status + " " + (body.error||"")); btn.disabled=false; btn.textContent="通过审批"; return; }
+    if(!r.ok){ alert("审批失败：HTTP " + r.status + " " + (body.error||"")); btn.disabled=false; btn.textContent="通过 #" + btn.dataset.gate; return; }
+    btn.textContent = "已受理，等待推进…";
     await refreshDetail();
     await refreshRuns();
-  }catch(e){ alert("审批请求失败：" + e.message); btn.disabled=false; btn.textContent="通过审批"; }
+  }catch(e){ alert("审批请求失败：" + e.message); btn.disabled=false; btn.textContent="通过 #" + btn.dataset.gate; }
 }
 
 // Poll: refresh the list always; refresh the selected detail too.
